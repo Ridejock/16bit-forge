@@ -75,6 +75,7 @@ bytes. An id is at most 32 characters, from `A-Z`, `a-z`, `0-9`, `_` and `-`. At
 | `step <n> [p1=<buttons>] [p2=<buttons>]` | `OK frame=<n> lag=<n> movie=<...>` |
 | `ram wram\|sram <offset> <len>` | `OK <hex>` |
 | `wram_hash` | `OK <40 hex digits> frame=<n> lag=<n> movie=<...>` |
+| `shot <path>` | `OK shot <path> frame=<n> width=<w> height=<h>` |
 | `save <id>` | `OK saved <id>` |
 | `load <id>` | `OK loaded <id> frame=<n> lag=<n> movie=<...>` |
 | `free <id>` | `OK freed <id>` |
@@ -125,6 +126,17 @@ WRAM is the whole work RAM the core exposes (128 KiB). SRAM is the cartridge bat
 RAM, when the game has any.
 
 The bridge does not write memory.
+
+### Picture
+
+`shot <path>` writes the picture the game window is showing, with no border and no
+scaling, as a PNG. The size is the picture's own size. The path is the rest of the
+line, so it may contain spaces. The command does not run any frames. The machine and
+the work-RAM hash are unchanged. It is refused in race mode, like every other command.
+
+```text
+OK shot path/to/my shot.png frame=120 width=256 height=224
+```
 
 ### Snapshots
 
