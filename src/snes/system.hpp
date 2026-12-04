@@ -89,6 +89,7 @@ public:
     auto msu1_samples() const -> const std::vector<int16_t>& { return msu1_samples_; }
     auto set_draw_pixels(bool on) -> void { ppu.set_draw_pixels(on); }
     auto draw_pixels() const -> bool { return ppu.draw_pixels(); }
+    auto interlace() const -> bool { return ppu.interlace(); }
 
 private:
     memory::Bus bus;

@@ -73,9 +73,9 @@ struct Harness {
     BridgeMarks marks;
     BridgeEnv env{"16bit Forge test", "bridge-test"};
 
-    Harness() : dir(scratch_dir()) {
+    explicit Harness(bool interlace = false) : dir(scratch_dir()) {
         emu.set_data_dir(dir.string());
-        CHECK(emu.load(test_rom::write_test_rom(7)));
+        CHECK(emu.load(test_rom::write_test_rom(7, interlace)));
     }
 
     auto run(std::string_view line) -> BridgeReply { return bridge_execute(emu, marks, line, env); }
@@ -323,8 +323,9 @@ auto hold(Emulator& emu, uint16_t buttons) -> void {
     emu.set_pad(1, 0, 0);
 }
 
-// Same presses the bridge steps below use. `draw_last_only`: pixels off except each batch's last frame.
-auto play_batches(Emulator& emu, bool draw_last_only) -> void {
+// Same presses the bridge steps below use. `draw_tail` 0 draws every frame. 1 draws only
+// the last frame of each batch. 2 draws that frame and the one before it.
+auto play_batches(Emulator& emu, int draw_tail) -> void {
     const struct {
         int frames;
         uint16_t buttons;
@@ -336,11 +337,17 @@ auto play_batches(Emulator& emu, bool draw_last_only) -> void {
     for (const auto& batch : batches) {
         hold(emu, batch.buttons);
         for (int i = 0; i < batch.frames; i++) {
-            if (draw_last_only) emu.set_draw_pixels(i + 1 == batch.frames);
+            if (draw_tail > 0) emu.set_draw_pixels(i >= batch.frames - draw_tail);
             emu.run_frame();
         }
         emu.set_draw_pixels(true);
     }
+}
+
+auto shown_picture(const Emulator& emu) -> std::vector<uint32_t> {
+    const uint32_t* px = emu.framebuffer();
+    const size_t n = static_cast<size_t>(emu.width()) * static_cast<size_t>(emu.height());
+    return px ? std::vector<uint32_t>(px, px + n) : std::vector<uint32_t>{};
 }
 
 auto same_state(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> bool {
@@ -360,14 +367,14 @@ auto same_state(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) ->
 // machine, including the picture of the frame the run stops on.
 auto test_draw_skip_matches() -> void {
     Harness full;
-    play_batches(full.emu, false);
+    play_batches(full.emu, 0);
     const std::string hash = full.emu.wram_sha1_hex();
     const std::vector<uint8_t> state = full.emu.save_snapshot();
     CHECK(hash.size() == 40);
     CHECK(!state.empty());
 
     Harness pixels;
-    play_batches(pixels.emu, true);
+    play_batches(pixels.emu, 1);
     CHECK(pixels.emu.wram_sha1_hex() == hash);
     CHECK(same_state(pixels.emu.save_snapshot(), state));
 
@@ -384,6 +391,76 @@ auto test_draw_skip_matches() -> void {
     CHECK(bridge.emu.wram_sha1_hex() == hash);
     CHECK(same_state(bridge.emu.save_snapshot(), state));
     CHECK(bridge.run("step 1").picture);  // the frame a step stops on is drawn
+}
+
+// Interlace weaves two frames. The batch that draws the stopping frame and the one
+// before it must match a full draw, including the picture that would be published.
+auto test_interlace_weave_matches() -> void {
+    Harness full(true);
+    play_batches(full.emu, 0);
+    CHECK(full.emu.interlace());
+    CHECK(full.emu.height() == 448);
+    const std::string hash = full.emu.wram_sha1_hex();
+    const std::vector<uint8_t> state = full.emu.save_snapshot();
+    const std::vector<uint32_t> picture = shown_picture(full.emu);
+
+    Harness tail(true);
+    play_batches(tail.emu, 2);
+    CHECK(tail.emu.wram_sha1_hex() == hash);
+    CHECK(same_state(tail.emu.save_snapshot(), state));
+    CHECK(tail.emu.width() == full.emu.width());
+    CHECK(tail.emu.height() == full.emu.height());
+    CHECK(shown_picture(tail.emu) == picture);
+
+    Harness bridge(true);
+    const char* lines[] = {"step 30 p1=B", "step 40 p1=Left", "step 25 p1=B+Right"};
+    const char* frames[] = {"frame=30 ", "frame=70 ", "frame=95 "};
+    for (int i = 0; i < 3; i++) {
+        bridge.marks.last_picture_ns = steady_now();
+        CHECK(bridge.run(lines[i]).line.find(frames[i]) != std::string::npos);
+    }
+    CHECK(bridge.emu.wram_sha1_hex() == hash);
+    CHECK(same_state(bridge.emu.save_snapshot(), state));
+    CHECK(shown_picture(bridge.emu) == picture);
+}
+
+// Commands that replace the machine ask the window to show the new picture.
+auto test_republish() -> void {
+    Harness h;
+    const fs::path movie = h.dir / "republish.bfm";
+    const BridgeReply recording = h.run("record " + movie.string());
+    CHECK(recording.line == "OK recording " + movie.string());
+    CHECK(recording.picture);  // power-on recording boots the machine
+    CHECK(h.run("step 4 p1=B").picture);
+    CHECK(h.run("stop").line == "OK stopped frames=4");
+    const BridgeReply from_state = h.run("record_state " + (h.dir / "from-state.bfm").string());
+    CHECK(from_state.line.rfind("OK recording ", 0) == 0);
+    CHECK(!from_state.picture);  // the machine itself did not change
+    CHECK(h.run("stop").line == "OK stopped frames=0");
+
+    const BridgeReply playing = h.run("play " + movie.string());
+    CHECK(playing.line.rfind("OK playing frames=", 0) == 0);
+    CHECK(playing.picture);
+
+    const std::string wrong(40, '0');
+    const BridgeReply mismatch = h.run("play hash " + wrong + " " + movie.string());
+    CHECK(mismatch.line.rfind("ERR mismatch ", 0) == 0);
+    CHECK(mismatch.picture);  // the movie was installed, then the hash failed
+    CHECK(h.run("stop").line.rfind("OK stopped ", 0) == 0);
+
+    const BridgeReply powered = h.run("power");
+    CHECK(powered.line.rfind("OK power ", 0) == 0);
+    CHECK(powered.picture);
+    CHECK(h.run("step 2").picture);
+    CHECK(h.run("save s").line == "OK saved s");
+    CHECK(!h.run("save s").picture);
+    CHECK(h.run("step 1 p1=A").picture);
+    const BridgeReply loaded = h.run("load s");
+    CHECK(loaded.line.rfind("OK loaded s ", 0) == 0);
+    CHECK(loaded.picture);
+    const BridgeReply reset = h.run("reset");
+    CHECK(reset.line.rfind("OK reset ", 0) == 0);
+    CHECK(reset.picture);
 }
 
 // ---- listener --------------------------------------------------------------------------------
@@ -695,6 +772,8 @@ int main() {
         {"Protocol: commands and rejected lines", test_parse},
         {"WRAM hash, snapshots, movies, race mode", test_commands_and_hash},
         {"Skipped pictures match a full draw", test_draw_skip_matches},
+        {"Interlaced skip matches a full draw", test_interlace_weave_matches},
+        {"State changes republish the picture", test_republish},
         {"Listener: loopback, pause, race disconnect", test_listener},
     };
     int failed = 0;

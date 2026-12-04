@@ -10,7 +10,10 @@ commands, and the window's Run / Pause control (Space) does not start frames. Fr
 move when the client says `step`, or when a movie is played through to the end. A step
 does not draw every frame it runs, so a client is not held to the speed of the picture.
 While a step runs, the picture is refreshed about 20 times a second, and the frame the
-step stops on is always drawn. When the step finishes, the window shows that frame.
+step stops on is always drawn. A picture made of two fields is shown only once both
+of those fields have been drawn. When the step finishes, the window shows that frame.
+`record` from power-on, `play`, `load`, `reset` and `power` put a new picture in the
+window as well.
 Skipping a picture does not change anything the game can read.
 
 Race mode closes the bridge. Turning race mode on drops a connected client and stops

@@ -190,6 +190,8 @@ auto Emulator::set_draw_pixels(bool on) -> void {
     if (system_) system_->set_draw_pixels(on);
 }
 
+auto Emulator::interlace() const -> bool { return system_ && system_->interlace(); }
+
 auto Emulator::run_frame() -> void {
     if (!system_) return;
     const speedrun::FrameInput in = next_input();  // a movie's power cycle reboots the game here

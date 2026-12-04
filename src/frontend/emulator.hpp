@@ -82,6 +82,9 @@ public:
     // Bridge steps turn this off for frames whose pixels the window will not show.
     // The frame still runs; only the pixel write is skipped.
     auto set_draw_pixels(bool on) -> void;
+    // SETINI interlace, as set for the frame about to run. The picture then keeps the
+    // previous frame's other rows.
+    auto interlace() const -> bool;
 
     auto loaded() const -> bool { return system_ != nullptr; }
     auto rom_path() const -> const std::string& { return rom_path_; }

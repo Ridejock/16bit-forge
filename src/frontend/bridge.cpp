@@ -416,6 +416,12 @@ auto err_line(std::string reason) -> BridgeReply { return {"ERR " + std::move(re
 
 auto ok_line(std::string rest) -> BridgeReply { return {"OK " + std::move(rest), false}; }
 
+// The window should show whatever picture this command left behind.
+auto show(BridgeReply reply) -> BridgeReply {
+    reply.picture = true;
+    return reply;
+}
+
 constexpr uint64_t kPictureGapNs = 50'000'000;  // show a frame 20 times a second, not once a step
 
 auto steady_ns() -> uint64_t {
@@ -448,9 +454,12 @@ auto movie_edge(const Emulator& emu) -> MovieEdge {
 
 // Pixel work is most of a frame. Plot about 20 times a second, and always plot the
 // frame the run stops on and the one before it. A picture woven from two fields keeps
-// the previous frame's rows, so that field has to be real.
+// the previous frame's rows, so a heartbeat publishes only after that field was drawn too.
 auto run_bridge_frames(Emulator& emu, BridgeMarks& marks, uint64_t frames, const BridgeEnv& env, bool movie) -> FrameRun {
     bool drew = false;
+    // The frame already on screen was plotted, unless this is the first picture.
+    bool prev_drawn = marks.last_picture_ns != 0;
+    bool finish_weave = false;  // this field is drawn; publish the next one with it
     std::string error;
     for (uint64_t i = 0; i < frames && error.empty(); i++) {
         if (cancelled(env)) {
@@ -465,14 +474,28 @@ auto run_bridge_frames(Emulator& emu, BridgeMarks& marks, uint64_t frames, const
         const bool due = marks.last_picture_ns == 0 || now - marks.last_picture_ns >= kPictureGapNs;
         // Keep drawing until a real picture replaces the test pattern, then only on the
         // heartbeat and on the frames the step leaves behind.
-        const bool preview = due || emu.showing_test_pattern();
-        const bool show = end || before_end || preview;
-        emu.set_draw_pixels(show);
+        const bool preview = due || emu.showing_test_pattern() || finish_weave;
+        bool plot = end || before_end || preview;
+        // A woven heartbeat needs the previous field. Draw this one and publish the next
+        // when that field was skipped. The stopping frame is published after the command.
+        bool publish = false;
+        if (preview && !end) {
+            const bool pair_ready = finish_weave || !emu.interlace() || prev_drawn;
+            if (!pair_ready) {
+                plot = true;
+                finish_weave = true;
+            } else {
+                publish = true;
+                finish_weave = false;
+            }
+        }
+        emu.set_draw_pixels(plot);
         emu.run_frame();
-        if (show) {
+        prev_drawn = plot;
+        if (plot) {
             drew = true;
-            marks.last_picture_ns = steady_ns();
-            if (preview && env.show_picture) env.show_picture(env.show_picture_arg);
+            if (preview) marks.last_picture_ns = steady_ns();
+            if (publish && env.show_picture) env.show_picture(env.show_picture_arg);
         }
     }
     emu.set_draw_pixels(true);
@@ -569,9 +592,7 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         if (it == marks.saved.end()) return err_line("unknown snapshot");
         if (!need_game(emu)) return err_line("no game");
         if (!emu.load_snapshot(it->second)) return err_line("could not load snapshot");
-        BridgeReply reply = ok_line("loaded " + cmd.id + " " + frame_fields(emu));
-        reply.picture = true;
-        return reply;
+        return show(ok_line("loaded " + cmd.id + " " + frame_fields(emu)));
     }
     case Cmd::Free:
         if (marks.saved.erase(cmd.id) == 0) return err_line("unknown snapshot");
@@ -581,7 +602,10 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         const speedrun::MovieStart start = cmd.from_state ? speedrun::MovieStart::SaveState : speedrun::MovieStart::PowerOn;
         const std::string why = emu.record_movie(start, cmd.path, {env.version, env.author});
         if (!why.empty()) return err_line(why);
-        return ok_line("recording " + cmd.path);
+        BridgeReply reply = ok_line("recording " + cmd.path);
+        // Power-on recording boots the machine, so the window's old picture is gone.
+        if (start == speedrun::MovieStart::PowerOn) reply = show(std::move(reply));
+        return reply;
     }
     case Cmd::Stop: {
         if (emu.movie_mode() == MovieMode::Off) return err_line("no movie");
@@ -596,34 +620,29 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         if (const std::string why = speedrun::read_movie(cmd.path, movie); !why.empty()) return err_line(why);
         const uint64_t total = movie.frames.size();
         if (const std::string why = emu.play_movie(std::move(movie), cmd.path); !why.empty()) return err_line(why);
-        if (cmd.hash.empty()) return ok_line("playing frames=" + std::to_string(total));
-        if (!emu.set_playback_wram_hash(cmd.hash)) return err_line("hash must be 40 hex digits");
+        // The movie is installed (a power-on or a saved machine). The window must show it
+        // even when the hash check then fails or no frames are run.
+        if (cmd.hash.empty()) return show(ok_line("playing frames=" + std::to_string(total)));
+        if (!emu.set_playback_wram_hash(cmd.hash)) return show(err_line("hash must be 40 hex digits"));
         const FrameRun run = run_bridge_frames(emu, marks, total, env, true);
-        if (!run.error.empty()) return err_line(run.error);
+        if (!run.error.empty()) return show(err_line(run.error));
         const Emulator::WramHashResult result = emu.playback_wram_hash();
         const std::string fields = frame_fields(emu);
-        if (!result.checked) return err_line("playback did not reach the end");
-        BridgeReply reply = result.match
-                                ? ok_line("match " + fields + " wram_hash=" + result.actual)
-                                : err_line("mismatch " + fields + " wram_hash=" + result.actual + " expected=" + result.expected);
-        reply.picture = run.picture;
-        return reply;
+        if (!result.checked) return show(err_line("playback did not reach the end"));
+        return show(result.match ? ok_line("match " + fields + " wram_hash=" + result.actual)
+                                  : err_line("mismatch " + fields + " wram_hash=" + result.actual + " expected=" + result.expected));
     }
     case Cmd::Reset: {
         if (!need_game(emu)) return err_line("no game");
         if (emu.movie_mode() == MovieMode::Playing) return err_line("a movie is playing");
         emu.reset();
-        BridgeReply reply = ok_line("reset " + frame_fields(emu));
-        reply.picture = true;
-        return reply;
+        return show(ok_line("reset " + frame_fields(emu)));
     }
     case Cmd::Power: {
         if (!need_game(emu)) return err_line("no game");
         if (emu.movie_mode() == MovieMode::Playing) return err_line("a movie is playing");
         if (!emu.power_cycle()) return err_line("could not power on");
-        BridgeReply reply = ok_line("power " + frame_fields(emu));
-        reply.picture = true;
-        return reply;
+        return show(ok_line("power " + frame_fields(emu)));
     }
     }
     return err_line("unknown command");

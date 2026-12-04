@@ -56,6 +56,9 @@ public:
     auto get_framebuffer() const -> const uint32_t*;
     auto frame_width() const -> int { return frame_w_; }
     auto frame_height() const -> int { return frame_h_; }
+    // SETINI bit 0 as the game has it now. A frame about to run weaves its picture with the
+    // previous frame when this is set; the bit is latched at the first visible line.
+    auto interlace() const -> bool { return (setini & 0x01) != 0; }
     // Off skips writing pixels. Beam timing, HDMA, sprite range and time flags,
     // and the hi-res width of the frame still run, so a skipped picture does not
     // change anything a game can read and the next frame starts at the same size.
@@ -103,7 +106,7 @@ private:
     bool draw_pixels_ = true;
     bool frame_interlace_ = false;  // SETINI bits 0 and 2 as latched at the first visible line
     bool frame_overscan_ = false;
-    bool frame_had_hires_ = false;  // a hi-res line was drawn this frame
+    bool frame_had_hires_ = false;  // this frame's hi-res width was recorded, whether or not its pixels were drawn
     bool last_frame_hires_ = false;
     int line_clock = 0;
     int current_scanline = 0;
