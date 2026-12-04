@@ -335,7 +335,8 @@ auto Emulator::record_movie(speedrun::MovieStart start, const std::string& path,
     if (start == speedrun::MovieStart::SaveState && !speedrun::race_allows(race_, speedrun::Guard::SaveState)) {
         return speedrun::blocked_message(speedrun::Guard::SaveState);
     }
-    std::string why = stop_movie();
+    // Stop the open movie first. A failed write must not start another recording on top of it.
+    if (const std::string why = stop_movie(); !why.empty()) return why;
     speedrun::Movie m;
     m.id = speedrun::new_movie_id();
     m.start = start;
@@ -361,7 +362,7 @@ auto Emulator::record_movie(speedrun::MovieStart start, const std::string& path,
     pending_events_ = 0;
     start_journal();
     utils::Logger::info(utils::LogChannel::Rom, "Movie: recording %s to %s", std::string(speedrun::info(start).label).c_str(), path.c_str());
-    return why;
+    return {};
 }
 
 auto Emulator::play_movie(speedrun::Movie movie, const std::string& path) -> std::string {
@@ -370,7 +371,7 @@ auto Emulator::play_movie(speedrun::Movie movie, const std::string& path) -> std
     if (movie.start == speedrun::MovieStart::SaveState && !speedrun::race_allows(race_, speedrun::Guard::LoadState)) {
         return speedrun::blocked_message(speedrun::Guard::LoadState);
     }
-    if (const std::string why = stop_movie(); !why.empty()) utils::Logger::error(utils::LogChannel::Rom, "Movie: %s", why.c_str());
+    if (const std::string why = stop_movie(); !why.empty()) return why;
     flush_sram();
     if (movie.start == speedrun::MovieStart::PowerOn) {
         if (!boot(std::string(rom_path_), false)) return "could not restart " + rom_name_;

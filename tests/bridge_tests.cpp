@@ -183,6 +183,8 @@ auto test_commands_and_hash() -> void {
     }
 
     Harness h;
+    CHECK(h.run("").line == "ERR empty");
+    CHECK(h.run("   ").line == "ERR empty");
     CHECK(h.run("frames").line.rfind("OK frame=0 ", 0) == 0);
     CHECK(h.run("pause").line.rfind("OK paused frame=0 ", 0) == 0);
     CHECK(h.run("step 30 p1=B").line.find("frame=30 ") != std::string::npos);
@@ -214,7 +216,13 @@ auto test_commands_and_hash() -> void {
     CHECK(h.run("free missing").line == "ERR unknown snapshot");
 
     CHECK(h.run("step 4").line.find("frame=") != std::string::npos);
+    const std::string ram_before_reset = h.run("ram wram 0 1").line;
     CHECK(h.run("reset").line.rfind("OK reset frame=0 ", 0) == 0);
+    CHECK(h.run("ram wram 0 1").line == ram_before_reset);  // reset keeps work RAM
+    CHECK(h.run("frames").line.rfind("OK frame=0 ", 0) == 0);
+    CHECK(h.run("power").line.rfind("OK power frame=0 ", 0) == 0);
+    CHECK(h.run("ram wram 0 1").line == "OK 55");  // power-on fill, not the bytes reset kept
+    CHECK(h.run("frames").line.rfind("OK frame=0 ", 0) == 0);
     CHECK(h.run("step 3 p1=Start").line.find("frame=3 ") != std::string::npos);
     CHECK(h.run("power").line.rfind("OK power frame=0 ", 0) == 0);
 
@@ -260,6 +268,20 @@ auto test_commands_and_hash() -> void {
     CHECK(h.emu.frame_count() == at_end);
     CHECK(h.run("stop").line.rfind("OK stopped frames=22", 0) == 0);
     CHECK(h.run("play " + (h.dir / "missing.bfm").string()).line.rfind("ERR ", 0) == 0);
+
+    {
+        // The previous movie cannot be written (its path is a folder). Recording must not start.
+        const fs::path blocked = h.dir / "blocked.bfm";
+        CHECK(h.run("record " + blocked.string()).line.rfind("OK recording ", 0) == 0);
+        CHECK(h.run("step 2 p1=A").line.find("movie=recording") != std::string::npos);
+        std::error_code ec;
+        fs::remove(blocked, ec);
+        fs::create_directories(blocked);
+        const BridgeReply again = h.run("record " + (h.dir / "next.bfm").string());
+        CHECK(again.line.rfind("ERR could not write ", 0) == 0);
+        CHECK(h.emu.movie_mode() == MovieMode::Off);
+        fs::remove_all(blocked, ec);
+    }
 
     const fs::path state_movie = h.dir / "from-state.bfm";
     CHECK(h.run("step 2").line.find("frame=") != std::string::npos);
@@ -507,8 +529,15 @@ auto test_listener() -> void {
         CHECK(!early.connect_to(port));
     }
 
+    thread.call([](EmuThread::Core& core) { core.state = RunState::Running; });
     bridge.resume_after_race();
     CHECK(wait_until([&] { return bridge.listening(); }));
+    const uint64_t at_listen = thread.call([](EmuThread::Core& core) { return core.emu.frame_count(); });
+    const bool paused_at_listen = thread.call([](EmuThread::Core& core) { return core.state == RunState::Paused; });
+    CHECK(paused_at_listen);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const uint64_t still_listening = thread.call([](EmuThread::Core& core) { return core.emu.frame_count(); });
+    CHECK(still_listening == at_listen);
     Client client;
     CHECK(wait_until([&] { return client.connect_to(port); }));
     CHECK(wait_until([&] { return bridge.client_connected(); }));
@@ -525,6 +554,14 @@ auto test_listener() -> void {
     const uint64_t after = thread.call([](EmuThread::Core& core) { return core.emu.frame_count(); });
     CHECK(after == before + 4);
     CHECK(stepped.find("frame=" + std::to_string(after)) != std::string::npos);
+    thread.wait_frame(EmuThread::kFrameNs * 8);
+    CHECK(thread.take_frame());
+    CHECK(thread.frame().frame == after);
+    CHECK(client.command("") == "ERR empty");
+    thread.call([](EmuThread::Core& core) { core.state = RunState::Running; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const uint64_t held = thread.call([](EmuThread::Core& core) { return core.emu.frame_count(); });
+    CHECK(held == after);
     const std::string hashed = client.command("wram_hash");
     CHECK(hashed.rfind("OK ", 0) == 0 && digest_of(hashed).size() == 40);
 

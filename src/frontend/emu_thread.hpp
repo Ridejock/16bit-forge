@@ -217,6 +217,9 @@ public:
     auto set_scope(const bitforge::ScopeInput& input) -> void;
     // UI thread: the rewind and fast-forward hotkeys as held right now.
     auto set_speed_input(bool rewind, bool fast_forward) -> void;
+    // A bridge client is connected. The emulation thread will not run frames on its own
+    // (run, pause, or frame advance from the window) until this is cleared.
+    auto set_bridge_client(bool on) -> void { bridge_client_.store(on, std::memory_order_release); }
 
     // UI thread: wait up to timeout_ns for a frame newer than the last take_frame(), then take
     // the newest one, if any (true). frame() is the last one taken.
@@ -262,6 +265,7 @@ private:
     std::atomic<uint32_t> mouse_buttons_{0};  // bit 0 left, bit 1 right
     std::atomic<uint32_t> scope_{0};          // packed ScopeInput (see pack_scope)
     std::atomic<uint32_t> speed_input_{0};               // bit 0 rewind, bit 1 fast-forward
+    std::atomic<bool> bridge_client_{false};
     std::vector<int16_t> fast_audio_;                    // a fast-forward batch's samples
     std::vector<int16_t> fast_msu_;
     std::vector<int16_t> step_audio_;                    // what one display frame queues: APU

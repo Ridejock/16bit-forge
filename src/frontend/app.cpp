@@ -245,8 +245,17 @@ auto App::run(const LaunchOptions& options) -> int {
     }
     screenshot_path_ = options.screenshot;
     emu_thread_.set_exit_after_frames(options.exit_after_frames);
-    emu_thread_.start();
     const int bridge_port = options.bridge_port.value_or(settings_.bridge.port);
+    // Pause before the thread runs, so the first bridge command is not a few frames
+    // into a game that started while the port was still coming up.
+    if (bridge_port > 0 && !settings_.race.enabled) {
+        emu_thread_.call([](EmuThread::Core& c) {
+            c.state = RunState::Paused;
+            c.advance_one = false;
+            c.fast_forward_toggled = false;
+        });
+    }
+    emu_thread_.start();
     if (bridge_port > 0) {
         const bool race = settings_.race.enabled;
         if (!bridge_.start(emu_thread_, bridge_port, {running_version(), settings_.movie.author}, race)) {
@@ -377,8 +386,10 @@ auto App::boot(const std::string& path) -> void {
     }
     if (!reused && !restore_window(game_.window(), settings_.window.game)) place_game_window();
     input_.release_all();
-    emu_thread_.call([](EmuThread::Core& c) {
-        c.state = RunState::Running;
+    const bool bridge_waiting = bridge_.listening() || bridge_.client_connected();
+    emu_thread_.call([bridge_waiting](EmuThread::Core& c) {
+        // A bridge that is already up keeps the new game paused until a command steps it.
+        c.state = bridge_waiting ? RunState::Paused : RunState::Running;
         c.advance_one = false;
         c.audio.begin_session();  // per-game underrun counters; the device starts once frames flow
     });
@@ -824,6 +835,10 @@ auto App::draw_menu_bar() -> void {
 }
 
 auto App::toggle_pause() -> void {
+    if (bridge_.client_connected()) {
+        notify("The automation bridge is driving; run and pause here wait until it disconnects");
+        return;
+    }
     emu_thread_.post([](EmuThread::Core& c) {
         if (!c.emu.loaded()) return;
         c.state = c.state == RunState::Running ? RunState::Paused : RunState::Running;

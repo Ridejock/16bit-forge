@@ -717,6 +717,8 @@ struct Bridge::Server {
             }
             set_nonblocking(fd);
             set_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+            // Before serve() reads a command: the frame loop must not run another picture.
+            emu->set_bridge_client(true);
             std::lock_guard lock(sock_mu);
             client_fd = fd;
             return fd;
@@ -742,12 +744,18 @@ struct Bridge::Server {
             core.fast_forward_toggled = false;
             BridgeReply reply = bridge_execute(core.emu, marks, line, env);
             if (core.emu.race() || cancelled(env)) reply.close = true;
+            // run_frame() inside the command does not go through the frame loop, which is
+            // what publishes a picture. Ask for one so the window shows where the game is.
+            if (core.emu.loaded()) core.republish = true;
             return reply;
         });
     }
 
     auto serve(Sock fd) -> void {
-        if (stop.load(std::memory_order_relaxed) || suspended.load(std::memory_order_relaxed)) return;
+        if (stop.load(std::memory_order_relaxed) || suspended.load(std::memory_order_relaxed)) {
+            emu->set_bridge_client(false);
+            return;
+        }
         client.store(true, std::memory_order_release);
         utils::Logger::info("Automation bridge: client connected");
         // Pause before the first command so the game cannot run ahead of it.
@@ -761,14 +769,22 @@ struct Bridge::Server {
                 break;
             }
             if (!line) break;
-            if (line->empty()) continue;
             const BridgeReply reply = dispatch(*line);
             if (!write_line(fd, reply.line)) break;
             if (reply.close) break;
         }
         clear_client(fd);
+        emu->set_bridge_client(false);
         client.store(false, std::memory_order_release);
         utils::Logger::info("Automation bridge: client disconnected");
+    }
+
+    auto pause_machine() -> void {
+        emu->call([](EmuThread::Core& core) {
+            core.state = RunState::Paused;
+            core.advance_one = false;
+            core.fast_forward_toggled = false;
+        });
     }
 
     auto run() -> void {
@@ -781,6 +797,9 @@ struct Bridge::Server {
             }
             if (stop.load(std::memory_order_relaxed)) break;
             if (!listening.load(std::memory_order_acquire)) {
+                // Paused before the port opens, so a client cannot observe frames that
+                // ran during the handshake.
+                pause_machine();
                 if (!open_listen()) {
                     utils::Logger::error("Automation bridge did not bind 127.0.0.1:%d", configured_port);
                     suspended.store(true, std::memory_order_release);
@@ -794,6 +813,7 @@ struct Bridge::Server {
                 continue;
             }
             if (stop.load(std::memory_order_relaxed) || suspended.load(std::memory_order_relaxed)) {
+                emu->set_bridge_client(false);
                 clear_client(fd);
                 close_sock(fd);
                 close_listen();
@@ -834,6 +854,7 @@ auto Bridge::start(EmuThread& emu, int port, BridgeEnv env, bool race_suspended)
     server_->env.cancel = &server_->suspended;  // stable: server_ is not moved after this
     server_->configured_port = port;
     server_->suspended.store(race_suspended, std::memory_order_release);
+    if (!race_suspended) server_->pause_machine();
     if (!race_suspended && !server_->open_listen()) {
         utils::Logger::error("Automation bridge did not bind 127.0.0.1:%d", port);
         server_.reset();

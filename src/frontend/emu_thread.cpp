@@ -375,7 +375,11 @@ auto EmuThread::step() -> bool {
     const bool race = c.emu.race();
     const bool advance = c.advance_one && speedrun::race_allows(race, speedrun::Guard::FrameAdvance);
     if (c.advance_one && !advance) c.advance_one = false;
-    const bool stepping = c.emu.loaded() && !held && (c.state == RunState::Running || advance);
+    // A connected bridge client steps with run_frame() inside a command. The window's run
+    // toggle and frame advance must not move the game between those commands.
+    const bool bridge_client = bridge_client_.load(std::memory_order_acquire);
+    if (bridge_client) c.advance_one = false;
+    const bool stepping = c.emu.loaded() && !held && !bridge_client && (c.state == RunState::Running || advance);
     if (c.emu.rom_path() != c.rewind_rom) {  // another game (or none): its history goes
         c.rewind.clear();
         c.rewind_rom = c.emu.rom_path();

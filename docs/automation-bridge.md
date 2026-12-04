@@ -4,10 +4,11 @@ The automation bridge lets a program on this computer drive a game that 16bit Fo
 already has loaded. It is off unless you turn it on. Nothing listens on any address
 except `127.0.0.1`.
 
-A client pauses the game when it connects, then sends one text command per line and
-reads one reply line. The game stays paused between commands, so it does not run ahead
-of the client. Frames move when the client says `step`, or when a movie is played
-through to the end.
+The bridge pauses the game before it starts listening, then sends one reply for every
+line, including a blank one. While a client is connected the game stays paused between
+commands, and the window's Run / Pause control (Space) does not start frames. Frames
+move when the client says `step`, or when a movie is played through to the end. Each
+of those steps is shown in the game window.
 
 Race mode closes the bridge. Turning race mode on drops a connected client and stops
 listening. Turning it off lets a bridge you configured listen again. A command that was
@@ -40,15 +41,16 @@ The status bar shows `Bridge 127.0.0.1:45454` while it is listening.
 Load the ROM from the command line or from File > Open ROM before you rely on memory
 or movies. The bridge does not open ROM files itself.
 
-The first command of a careful run should be `power`, `record`, or `play`. Connecting
-pauses the game, but a few frames may already have run before the client connected.
-`record` and `play` of a power-on movie start the game over.
+With a ROM on the command line and the bridge on, nothing runs until a command asks
+for it. The first `frames` reply is `frame=0`. `power`, `record`, and `play` of a
+power-on movie start the machine over, which is what a careful run wants: `reset`
+does not. See below.
 
 ## Protocol
 
 - TCP to `127.0.0.1` only. One client at a time.
 - UTF-8 text. One command per line, ending in `\n` (`\r\n` is fine).
-- One reply line, also ending in `\n`.
+- One reply line, also ending in `\n`. A blank line is `ERR empty`, not silence.
 - A reply is `OK` plus the rest, or `ERR` plus a short reason.
 - Command words and button names ignore case. Paths and snapshot ids do not.
 - While race mode is on, every command replies `ERR race mode` and the connection closes.
@@ -79,8 +81,15 @@ bytes. An id is at most 32 characters, from `A-Z`, `a-z`, `0-9`, `_` and `-`. At
 | `power` | `OK power frame=0 ...` |
 | `quit` | `OK bye` and the connection closes |
 
-`quit` closes the bridge connection, not 16bit Forge. The game stays paused; press
-Space to run it yourself.
+`quit` closes the bridge connection, not 16bit Forge. The game stays paused. After the
+client has disconnected, Space runs it again. While a client is connected, Space and
+Emulation > Run / Pause do not move the game.
+
+`reset` is the reset button. The processors restart, and the frame count and lag go
+back to 0 (frames since this reset). Work RAM is left as it was, so a hash after
+`reset` still depends on the earlier play. `power` turns the machine off and on: work
+RAM is the power-on fill, and the frame count is 0. Use `power`, `record`, or `play`
+when a run has to start from a known memory state.
 
 ### Buttons
 
