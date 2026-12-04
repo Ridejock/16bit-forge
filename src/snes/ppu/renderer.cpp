@@ -93,11 +93,25 @@ auto PPU::begin_line(int v) -> void {
     }
 }
 
+// Modes 5 and 6, and pseudo hi-res, widen the frame. That width is what the next frame
+// starts from, so a skipped picture still records it. The pixel write is the only part omitted.
+auto PPU::note_hires_width() -> void {
+    const bool hires = is_hires_mode(bgmode & 0x07) || (setini & 0x08) != 0;
+    if (!hires || (inidisp & 0x80) != 0) return;
+    frame_had_hires_ = true;
+    if (frame_w_ != kMaxWidth) set_frame_layout(kMaxWidth, frame_h_);
+}
+
 // Draws pixels [line_x, x_end) of line v with the registers as they are now. A register write
 // in the middle of a line draws up to the beam first, so raster effects split where they should.
 auto PPU::flush_line(int x_end) -> void {
     x_end = std::min(x_end, WIDTH);
     if (line_x >= x_end) return;
+    if (!draw_pixels_) {
+        note_hires_width();
+        line_x = x_end;
+        return;
+    }
     render_segment(current_scanline, line_x, x_end);
     line_x = x_end;
 }
@@ -118,10 +132,7 @@ auto PPU::render_segment(int v, int x0, int x1) -> void {
     const int mode = bgmode & 0x07;
     const bool hires_bg = is_hires_mode(mode);
     const bool hires = hires_bg || (setini & 0x08) != 0;  // two output pixels per dot
-    if (hires && !(inidisp & 0x80)) {
-        frame_had_hires_ = true;
-        if (frame_w_ != kMaxWidth) set_frame_layout(kMaxWidth, frame_h_);
-    }
+    note_hires_width();
     uint32_t* line = output_row(v);
     if (!line) return;
     const int scale = frame_w_ / WIDTH;  // output pixels per dot

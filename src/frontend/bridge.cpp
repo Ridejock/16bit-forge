@@ -416,6 +416,92 @@ auto err_line(std::string reason) -> BridgeReply { return {"ERR " + std::move(re
 
 auto ok_line(std::string rest) -> BridgeReply { return {"OK " + std::move(rest), false}; }
 
+// The window should show whatever picture this command left behind.
+auto show(BridgeReply reply) -> BridgeReply {
+    reply.picture = true;
+    return reply;
+}
+
+constexpr uint64_t kPictureGapNs = 50'000'000;  // show a frame 20 times a second, not once a step
+
+auto steady_ns() -> uint64_t {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count());
+}
+
+struct FrameRun {
+    std::string error;
+    bool picture = false;  // at least one frame was plotted
+};
+
+// How this run lines up with a movie, before the frame is consumed. `end`: this frame
+// is the movie's last. `before`: one frame of the movie remains after this one.
+struct MovieEdge {
+    bool end = false;
+    bool before = false;
+};
+
+auto movie_edge(const Emulator& emu) -> MovieEdge {
+    if (emu.movie_mode() != MovieMode::Playing) return {};
+    const MovieStatus st = emu.movie_status();
+    if (st.frames == 0 || st.frame >= st.frames) return {};
+    MovieEdge edge;
+    edge.end = st.frame + 1 >= st.frames;
+    edge.before = !edge.end && st.frame + 2 >= st.frames;
+    return edge;
+}
+
+// Pixel work is most of a frame. Plot about 20 times a second, and always plot the
+// frame the run stops on and the one before it. A picture woven from two fields keeps
+// the previous frame's rows, so a heartbeat publishes only after that field was drawn too.
+auto run_bridge_frames(Emulator& emu, BridgeMarks& marks, uint64_t frames, const BridgeEnv& env, bool movie) -> FrameRun {
+    bool drew = false;
+    // The frame already on screen was plotted, unless this is the first picture.
+    bool prev_drawn = marks.last_picture_ns != 0;
+    bool finish_weave = false;  // this field is drawn; publish the next one with it
+    std::string error;
+    for (uint64_t i = 0; i < frames && error.empty(); i++) {
+        if (cancelled(env)) {
+            error = "race mode";
+            break;
+        }
+        if (movie && emu.movie_at_end()) break;
+        const MovieEdge edge = movie ? movie_edge(emu) : MovieEdge{};
+        const bool end = i + 1 == frames || edge.end;
+        const bool before_end = !end && (i + 2 == frames || edge.before);
+        const uint64_t now = steady_ns();
+        const bool due = marks.last_picture_ns == 0 || now - marks.last_picture_ns >= kPictureGapNs;
+        // Keep drawing until a real picture replaces the test pattern, then only on the
+        // heartbeat and on the frames the step leaves behind.
+        const bool preview = due || emu.showing_test_pattern() || finish_weave;
+        bool plot = end || before_end || preview;
+        // A woven heartbeat needs the previous field. Draw this one and publish the next
+        // when that field was skipped. The stopping frame is published after the command.
+        bool publish = false;
+        if (preview && !end) {
+            const bool pair_ready = finish_weave || !emu.interlace() || prev_drawn;
+            if (!pair_ready) {
+                plot = true;
+                finish_weave = true;
+            } else {
+                publish = true;
+                finish_weave = false;
+            }
+        }
+        emu.set_draw_pixels(plot);
+        emu.run_frame();
+        prev_drawn = plot;
+        if (plot) {
+            drew = true;
+            if (preview) marks.last_picture_ns = steady_ns();
+            if (publish && env.show_picture) env.show_picture(env.show_picture_arg);
+        }
+    }
+    emu.set_draw_pixels(true);
+    return {std::move(error), drew};
+}
+
 auto frame_fields(const Emulator& emu) -> std::string {
     const char* movie = "off";
     if (emu.movie_mode() == MovieMode::Recording) movie = "recording";
@@ -485,12 +571,11 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
             emu.set_port_device(1, bitforge::Device::Gamepad);
             emu.set_pad(1, 0, cmd.pad1);
         }
-        for (int i = 0; i < cmd.frames; i++) {
-            if (cancelled(env)) return err_line("race mode");
-            if (playing && emu.movie_at_end()) break;  // don't run a live frame past the movie
-            emu.run_frame();
-        }
-        return ok_line(frame_fields(emu));
+        const FrameRun run = run_bridge_frames(emu, marks, static_cast<uint64_t>(cmd.frames), env, playing);
+        if (!run.error.empty()) return err_line(run.error);
+        BridgeReply reply = ok_line(frame_fields(emu));
+        reply.picture = run.picture;
+        return reply;
     }
     case Cmd::Save: {
         if (!need_game(emu)) return err_line("no game");
@@ -507,7 +592,7 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         if (it == marks.saved.end()) return err_line("unknown snapshot");
         if (!need_game(emu)) return err_line("no game");
         if (!emu.load_snapshot(it->second)) return err_line("could not load snapshot");
-        return ok_line("loaded " + cmd.id + " " + frame_fields(emu));
+        return show(ok_line("loaded " + cmd.id + " " + frame_fields(emu)));
     }
     case Cmd::Free:
         if (marks.saved.erase(cmd.id) == 0) return err_line("unknown snapshot");
@@ -517,7 +602,10 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         const speedrun::MovieStart start = cmd.from_state ? speedrun::MovieStart::SaveState : speedrun::MovieStart::PowerOn;
         const std::string why = emu.record_movie(start, cmd.path, {env.version, env.author});
         if (!why.empty()) return err_line(why);
-        return ok_line("recording " + cmd.path);
+        BridgeReply reply = ok_line("recording " + cmd.path);
+        // Power-on recording boots the machine, so the window's old picture is gone.
+        if (start == speedrun::MovieStart::PowerOn) reply = show(std::move(reply));
+        return reply;
     }
     case Cmd::Stop: {
         if (emu.movie_mode() == MovieMode::Off) return err_line("no movie");
@@ -532,28 +620,30 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         if (const std::string why = speedrun::read_movie(cmd.path, movie); !why.empty()) return err_line(why);
         const uint64_t total = movie.frames.size();
         if (const std::string why = emu.play_movie(std::move(movie), cmd.path); !why.empty()) return err_line(why);
-        if (cmd.hash.empty()) return ok_line("playing frames=" + std::to_string(total));
-        if (!emu.set_playback_wram_hash(cmd.hash)) return err_line("hash must be 40 hex digits");
-        for (uint64_t i = 0; i < total && !emu.movie_at_end(); i++) {
-            if (cancelled(env)) return err_line("race mode");
-            emu.run_frame();
-        }
+        // The movie is installed (a power-on or a saved machine). The window must show it
+        // even when the hash check then fails or no frames are run.
+        if (cmd.hash.empty()) return show(ok_line("playing frames=" + std::to_string(total)));
+        if (!emu.set_playback_wram_hash(cmd.hash)) return show(err_line("hash must be 40 hex digits"));
+        const FrameRun run = run_bridge_frames(emu, marks, total, env, true);
+        if (!run.error.empty()) return show(err_line(run.error));
         const Emulator::WramHashResult result = emu.playback_wram_hash();
         const std::string fields = frame_fields(emu);
-        if (!result.checked) return err_line("playback did not reach the end");
-        if (result.match) return ok_line("match " + fields + " wram_hash=" + result.actual);
-        return err_line("mismatch " + fields + " wram_hash=" + result.actual + " expected=" + result.expected);
+        if (!result.checked) return show(err_line("playback did not reach the end"));
+        return show(result.match ? ok_line("match " + fields + " wram_hash=" + result.actual)
+                                  : err_line("mismatch " + fields + " wram_hash=" + result.actual + " expected=" + result.expected));
     }
-    case Cmd::Reset:
+    case Cmd::Reset: {
         if (!need_game(emu)) return err_line("no game");
         if (emu.movie_mode() == MovieMode::Playing) return err_line("a movie is playing");
         emu.reset();
-        return ok_line("reset " + frame_fields(emu));
-    case Cmd::Power:
+        return show(ok_line("reset " + frame_fields(emu)));
+    }
+    case Cmd::Power: {
         if (!need_game(emu)) return err_line("no game");
         if (emu.movie_mode() == MovieMode::Playing) return err_line("a movie is playing");
         if (!emu.power_cycle()) return err_line("could not power on");
-        return ok_line("power " + frame_fields(emu));
+        return show(ok_line("power " + frame_fields(emu)));
+    }
     }
     return err_line("unknown command");
 }
@@ -745,8 +835,8 @@ struct Bridge::Server {
             BridgeReply reply = bridge_execute(core.emu, marks, line, env);
             if (core.emu.race() || cancelled(env)) reply.close = true;
             // run_frame() inside the command does not go through the frame loop, which is
-            // what publishes a picture. Ask for one so the window shows where the game is.
-            if (core.emu.loaded()) core.republish = true;
+            // what publishes a picture. Only a command that plotted one asks for it.
+            if (reply.picture && core.emu.loaded()) core.republish = true;
             return reply;
         });
     }
@@ -852,6 +942,8 @@ auto Bridge::start(EmuThread& emu, int port, BridgeEnv env, bool race_suspended)
     server_->emu = &emu;
     server_->env = std::move(env);
     server_->env.cancel = &server_->suspended;  // stable: server_ is not moved after this
+    server_->env.show_picture = [](void* arg) { static_cast<EmuThread*>(arg)->publish_picture(); };
+    server_->env.show_picture_arg = &emu;
     server_->configured_port = port;
     server_->suspended.store(race_suspended, std::memory_order_release);
     if (!race_suspended) server_->pause_machine();

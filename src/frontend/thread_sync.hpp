@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -57,10 +59,22 @@ public:
 
     // False if closed: nothing was queued.
     auto post(Command command) -> bool {
-        std::lock_guard lock(mutex_);
-        if (closed_) return false;
-        queue_.push_back(std::move(command));
+        {
+            std::lock_guard lock(mutex_);
+            if (closed_) return false;
+            queue_.push_back(std::move(command));
+        }
+        posted_.notify_one();
         return true;
+    }
+
+    // True when a command is waiting. An empty open queue waits up to timeout.
+    auto wait_posted(std::chrono::milliseconds timeout) -> bool {
+        std::unique_lock lock(mutex_);
+        if (closed_) return false;
+        if (!queue_.empty()) return true;
+        posted_.wait_for(lock, timeout, [this] { return closed_ || !queue_.empty(); });
+        return !queue_.empty();
     }
 
     // Worker thread: runs everything queued so far, in order. Returns how many ran. Commands
@@ -91,12 +105,14 @@ public:
             std::lock_guard lock(mutex_);
             closed_ = true;
         }
+        posted_.notify_all();
         return drain(context);
     }
 
 private:
     std::mutex run_mutex_;  // held while commands run (drain or inline)
     std::mutex mutex_;      // guards queue_ and closed_
+    std::condition_variable posted_;
     std::vector<Command> queue_;
     bool closed_ = true;
 };
