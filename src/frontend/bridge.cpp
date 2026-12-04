@@ -24,6 +24,7 @@
 
 #include "frontend/emu_thread.hpp"
 #include "frontend/emulator.hpp"
+#include "frontend/png.hpp"
 #include "speedrun/movie.hpp"
 #include "utils/logging.hpp"
 
@@ -177,7 +178,7 @@ auto cancelled(const BridgeEnv& env) -> bool {
 }
 
 enum class Cmd : uint8_t {
-    Hello, Pause, Frames, Step, Ram, Hash, Save, Load, Free, Record, Stop, Play, Reset, Power, Quit
+    Hello, Pause, Frames, Step, Ram, Hash, Shot, Save, Load, Free, Record, Stop, Play, Reset, Power, Quit
 };
 
 struct Command {
@@ -330,6 +331,13 @@ auto parse_command(std::string_view line, Command& cmd) -> std::string {
     if (name == "wram_hash") {
         cmd.cmd = Cmd::Hash;
         return no_more();
+    }
+    if (name == "shot") {
+        cmd.cmd = Cmd::Shot;
+        const std::string_view path = rest_path(line);
+        if (path.empty()) return "missing path";
+        cmd.path = std::string(path);
+        return {};
     }
     if (name == "stop") {
         cmd.cmd = Cmd::Stop;
@@ -552,6 +560,17 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         const std::string hex = emu.wram_sha1_hex();
         if (hex.empty()) return err_line("no wram");
         return ok_line(hex + " " + frame_fields(emu));
+    }
+    case Cmd::Shot: {
+        if (!need_game(emu)) return err_line("no game");
+        const uint32_t* pixels = emu.framebuffer();
+        const int w = emu.width();
+        const int h = emu.height();
+        if (!pixels || w < 1 || h < 1) return err_line("no picture");
+        // The picture already on screen. No frame runs, so the machine and its hash stay put.
+        if (!write_png(cmd.path, pixels, w, h)) return err_line("could not write " + cmd.path);
+        return ok_line("shot " + cmd.path + " frame=" + std::to_string(emu.frame_count()) + " width=" + std::to_string(w) +
+                       " height=" + std::to_string(h));
     }
     case Cmd::Ram: {
         if (!need_game(emu)) return err_line("no game");

@@ -118,6 +118,7 @@ add_executable(${PROJECT_NAME}
     src/frontend/app.cpp
     src/frontend/app_movie.cpp
     src/frontend/bridge.cpp
+    src/frontend/png.cpp
     src/frontend/audio.cpp
     src/frontend/emu_thread.cpp
     src/frontend/emulator.cpp
@@ -292,7 +293,7 @@ target_link_libraries(thread_tests PRIVATE bitforge_core SDL3::SDL3-static Threa
 # Automation bridge (src/frontend/bridge.*): the line protocol, WRAM SHA-1 replay check, in-memory
 # snapshots and movie record/play on the built-in test ROM, and the localhost listener (race mode
 # drops the client and stops listening). Headless.
-add_executable(bridge_tests tests/bridge_tests.cpp src/frontend/bridge.cpp src/frontend/emulator.cpp
+add_executable(bridge_tests tests/bridge_tests.cpp src/frontend/bridge.cpp src/frontend/png.cpp src/frontend/emulator.cpp
     src/frontend/emu_thread.cpp src/frontend/rewind.cpp src/frontend/audio.cpp src/frontend/wav_writer.cpp
     src/frontend/input.cpp)
 target_include_directories(bridge_tests PRIVATE src)
