@@ -56,6 +56,10 @@ public:
     auto get_framebuffer() const -> const uint32_t*;
     auto frame_width() const -> int { return frame_w_; }
     auto frame_height() const -> int { return frame_h_; }
+    // Off skips plotting. Beam timing, HDMA, and sprite-overflow flags still run.
+    // A bridge client steps faster than a picture can be shown.
+    auto set_draw_pixels(bool on) -> void { draw_pixels_ = on; }
+    auto draw_pixels() const -> bool { return draw_pixels_; }
 
     void dump_vram();
 
@@ -95,6 +99,7 @@ private:
     int frame_w_ = WIDTH;
     int frame_h_ = HEIGHT;
     bool field_ = false;            // toggles every frame
+    bool draw_pixels_ = true;
     bool frame_interlace_ = false;  // SETINI bits 0 and 2 as latched at the first visible line
     bool frame_overscan_ = false;
     bool frame_had_hires_ = false;  // a hi-res line was drawn this frame

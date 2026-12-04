@@ -98,6 +98,12 @@ auto PPU::begin_line(int v) -> void {
 auto PPU::flush_line(int x_end) -> void {
     x_end = std::min(x_end, WIDTH);
     if (line_x >= x_end) return;
+    // Advance the beam either way. A mid-line register write still splits the
+    // line at the right dot once drawing is on again.
+    if (!draw_pixels_) {
+        line_x = x_end;
+        return;
+    }
     render_segment(current_scanline, line_x, x_end);
     line_x = x_end;
 }

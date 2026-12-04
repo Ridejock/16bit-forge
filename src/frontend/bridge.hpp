@@ -34,11 +34,14 @@ inline constexpr int kBridgeMaxId = 32;
 // "3": nothing here is written to the save-state files.
 struct BridgeMarks {
     std::map<std::string, std::vector<uint8_t>> saved;
+    // steady_clock nanoseconds of the last frame whose pixels were drawn. 0: none yet.
+    uint64_t last_picture_ns = 0;
 };
 
 struct BridgeReply {
     std::string line;  // no trailing newline
     bool close = false;
+    bool picture = false;  // a new game picture was drawn; the window should show it
 };
 
 // What a recording started from the bridge writes into the movie.

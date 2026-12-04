@@ -87,6 +87,8 @@ public:
     auto mark_sram_dirty() -> void;
 
     auto msu1_samples() const -> const std::vector<int16_t>& { return msu1_samples_; }
+    auto set_draw_pixels(bool on) -> void { ppu.set_draw_pixels(on); }
+    auto draw_pixels() const -> bool { return ppu.draw_pixels(); }
 
 private:
     memory::Bus bus;

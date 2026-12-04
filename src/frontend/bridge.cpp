@@ -23,6 +23,8 @@
 #include "frontend/bridge.hpp"
 
 #include "frontend/emu_thread.hpp"
+
+#include <chrono>
 #include "frontend/emulator.hpp"
 #include "speedrun/movie.hpp"
 #include "utils/logging.hpp"
@@ -416,6 +418,38 @@ auto err_line(std::string reason) -> BridgeReply { return {"ERR " + std::move(re
 
 auto ok_line(std::string rest) -> BridgeReply { return {"OK " + std::move(rest), false}; }
 
+constexpr uint64_t kPictureGapNs = 50'000'000;  // show a frame 20 times a second, not once a step
+
+auto steady_ns() -> uint64_t {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count());
+}
+
+// Pixel work is most of a frame. Draw the last frame of a batch, and at most
+// a few times a second, so a one-frame client is not paced by the renderer.
+// "" on success. `marks.last_picture_ns` moves when a frame was plotted.
+auto run_bridge_frames(Emulator& emu, BridgeMarks& marks, uint64_t frames, const BridgeEnv& env, bool movie) -> std::string {
+    const uint64_t now = steady_ns();
+    const bool due = emu.showing_test_pattern() || marks.last_picture_ns == 0 || now - marks.last_picture_ns >= kPictureGapNs;
+    bool drew = false;
+    std::string error;
+    for (uint64_t i = 0; i < frames && error.empty(); i++) {
+        if (cancelled(env)) {
+            error = "race mode";
+            break;
+        }
+        if (movie && emu.movie_at_end()) break;
+        const bool show = due && i + 1 == frames;
+        emu.set_draw_pixels(show);
+        emu.run_frame();
+        drew = show;
+    }
+    emu.set_draw_pixels(true);
+    if (drew) marks.last_picture_ns = steady_ns();
+    return error;
+}
+
 auto frame_fields(const Emulator& emu) -> std::string {
     const char* movie = "off";
     if (emu.movie_mode() == MovieMode::Recording) movie = "recording";
@@ -485,12 +519,13 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
             emu.set_port_device(1, bitforge::Device::Gamepad);
             emu.set_pad(1, 0, cmd.pad1);
         }
-        for (int i = 0; i < cmd.frames; i++) {
-            if (cancelled(env)) return err_line("race mode");
-            if (playing && emu.movie_at_end()) break;  // don't run a live frame past the movie
-            emu.run_frame();
+        const uint64_t pictured = marks.last_picture_ns;
+        if (const std::string why = run_bridge_frames(emu, marks, static_cast<uint64_t>(cmd.frames), env, playing); !why.empty()) {
+            return err_line(why);
         }
-        return ok_line(frame_fields(emu));
+        BridgeReply reply = ok_line(frame_fields(emu));
+        reply.picture = marks.last_picture_ns != pictured;
+        return reply;
     }
     case Cmd::Save: {
         if (!need_game(emu)) return err_line("no game");
@@ -507,7 +542,9 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         if (it == marks.saved.end()) return err_line("unknown snapshot");
         if (!need_game(emu)) return err_line("no game");
         if (!emu.load_snapshot(it->second)) return err_line("could not load snapshot");
-        return ok_line("loaded " + cmd.id + " " + frame_fields(emu));
+        BridgeReply reply = ok_line("loaded " + cmd.id + " " + frame_fields(emu));
+        reply.picture = true;
+        return reply;
     }
     case Cmd::Free:
         if (marks.saved.erase(cmd.id) == 0) return err_line("unknown snapshot");
@@ -534,26 +571,33 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         if (const std::string why = emu.play_movie(std::move(movie), cmd.path); !why.empty()) return err_line(why);
         if (cmd.hash.empty()) return ok_line("playing frames=" + std::to_string(total));
         if (!emu.set_playback_wram_hash(cmd.hash)) return err_line("hash must be 40 hex digits");
-        for (uint64_t i = 0; i < total && !emu.movie_at_end(); i++) {
-            if (cancelled(env)) return err_line("race mode");
-            emu.run_frame();
-        }
+        const uint64_t pictured = marks.last_picture_ns;
+        if (const std::string why = run_bridge_frames(emu, marks, total, env, true); !why.empty()) return err_line(why);
         const Emulator::WramHashResult result = emu.playback_wram_hash();
         const std::string fields = frame_fields(emu);
         if (!result.checked) return err_line("playback did not reach the end");
-        if (result.match) return ok_line("match " + fields + " wram_hash=" + result.actual);
-        return err_line("mismatch " + fields + " wram_hash=" + result.actual + " expected=" + result.expected);
+        BridgeReply reply = result.match
+                                ? ok_line("match " + fields + " wram_hash=" + result.actual)
+                                : err_line("mismatch " + fields + " wram_hash=" + result.actual + " expected=" + result.expected);
+        reply.picture = marks.last_picture_ns != pictured;
+        return reply;
     }
-    case Cmd::Reset:
+    case Cmd::Reset: {
         if (!need_game(emu)) return err_line("no game");
         if (emu.movie_mode() == MovieMode::Playing) return err_line("a movie is playing");
         emu.reset();
-        return ok_line("reset " + frame_fields(emu));
-    case Cmd::Power:
+        BridgeReply reply = ok_line("reset " + frame_fields(emu));
+        reply.picture = true;
+        return reply;
+    }
+    case Cmd::Power: {
         if (!need_game(emu)) return err_line("no game");
         if (emu.movie_mode() == MovieMode::Playing) return err_line("a movie is playing");
         if (!emu.power_cycle()) return err_line("could not power on");
-        return ok_line("power " + frame_fields(emu));
+        BridgeReply reply = ok_line("power " + frame_fields(emu));
+        reply.picture = true;
+        return reply;
+    }
     }
     return err_line("unknown command");
 }
@@ -745,8 +789,8 @@ struct Bridge::Server {
             BridgeReply reply = bridge_execute(core.emu, marks, line, env);
             if (core.emu.race() || cancelled(env)) reply.close = true;
             // run_frame() inside the command does not go through the frame loop, which is
-            // what publishes a picture. Ask for one so the window shows where the game is.
-            if (core.emu.loaded()) core.republish = true;
+            // what publishes a picture. Only a command that plotted one asks for it.
+            if (reply.picture && core.emu.loaded()) core.republish = true;
             return reply;
         });
     }

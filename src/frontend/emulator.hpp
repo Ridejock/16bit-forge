@@ -79,6 +79,8 @@ public:
     auto set_race(bool on) -> void;
     auto race() const -> bool { return race_; }
     auto run_frame() -> void;
+    // Bridge steps turn this off for frames the window will not show.
+    auto set_draw_pixels(bool on) -> void;
 
     auto loaded() const -> bool { return system_ != nullptr; }
     auto rom_path() const -> const std::string& { return rom_path_; }
