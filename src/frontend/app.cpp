@@ -200,7 +200,10 @@ auto App::init() -> bool {
 }
 
 auto App::shutdown() -> void {
-    // The emulation thread goes first (it finishes queued commands), before any SDL teardown;
+    // The bridge thread calls into the emulation thread. Stop it first so it is not
+    // blocked in call(), and does not start another command, while that thread joins.
+    bridge_.stop();
+    // The emulation thread goes next (it finishes queued commands), before any SDL teardown;
     // after the join its core is ours again: the battery save is written here.
     emu_thread_.stop();
     EmuThread::Core& core = emu_thread_.core();
@@ -242,7 +245,25 @@ auto App::run(const LaunchOptions& options) -> int {
     }
     screenshot_path_ = options.screenshot;
     emu_thread_.set_exit_after_frames(options.exit_after_frames);
+    const int bridge_port = options.bridge_port.value_or(settings_.bridge.port);
+    // Pause before the thread runs, so the first bridge command is not a few frames
+    // into a game that started while the port was still coming up.
+    if (bridge_port > 0 && !settings_.race.enabled) {
+        emu_thread_.call([](EmuThread::Core& c) {
+            c.state = RunState::Paused;
+            c.advance_one = false;
+            c.fast_forward_toggled = false;
+        });
+    }
     emu_thread_.start();
+    if (bridge_port > 0) {
+        const bool race = settings_.race.enabled;
+        if (!bridge_.start(emu_thread_, bridge_port, {running_version(), settings_.movie.author}, race)) {
+            utils::Logger::error("Automation bridge did not start");
+        } else if (race) {
+            utils::Logger::info("Automation bridge is off: race mode is on");
+        }
+    }
 
     while (!quit_) {
         // Wake for each emulated frame (or after a frame period when none comes: no ROM, paused),
@@ -365,8 +386,10 @@ auto App::boot(const std::string& path) -> void {
     }
     if (!reused && !restore_window(game_.window(), settings_.window.game)) place_game_window();
     input_.release_all();
-    emu_thread_.call([](EmuThread::Core& c) {
-        c.state = RunState::Running;
+    const bool bridge_waiting = bridge_.listening() || bridge_.client_connected();
+    emu_thread_.call([bridge_waiting](EmuThread::Core& c) {
+        // A bridge that is already up keeps the new game paused until a command steps it.
+        c.state = bridge_waiting ? RunState::Paused : RunState::Running;
         c.advance_one = false;
         c.audio.begin_session();  // per-game underrun counters; the device starts once frames flow
     });
@@ -812,6 +835,10 @@ auto App::draw_menu_bar() -> void {
 }
 
 auto App::toggle_pause() -> void {
+    if (bridge_.client_connected()) {
+        notify("The automation bridge is driving; run and pause here wait until it disconnects");
+        return;
+    }
     emu_thread_.post([](EmuThread::Core& c) {
         if (!c.emu.loaded()) return;
         c.state = c.state == RunState::Running ? RunState::Paused : RunState::Running;
@@ -1799,6 +1826,12 @@ auto App::draw_status_bar() -> void {
         ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.f), "|  RACE MODE");
         ImGui::SetItemTooltip("Race mode is on (Speedrun > Race mode).");
     }
+    if (bridge_.listening()) {
+        ImGui::SameLine();
+        ImGui::Text("|  Bridge 127.0.0.1:%d", bridge_.port());
+        ImGui::SetItemTooltip("Automation bridge: a program on this computer can drive the loaded game.\n"
+                              "It turns off in race mode. docs/automation-bridge.md");
+    }
     draw_movie_status();
     if (status_.rewinding) {
         ImGui::SameLine();
@@ -1824,13 +1857,23 @@ auto App::request_race(bool on) -> void {
 }
 
 auto App::set_race(bool on) -> void {
+    // The bridge can change input, memory and time. Drop it before the game restarts,
+    // the same way the other race guards are already off once race mode is on. A command
+    // already running finishes (the emulation thread does one command at a time); the
+    // restart below then powers the game on, so that command is not part of the race run.
+    // Turning race mode off lets a configured bridge listen again.
+    if (on) bridge_.suspend_for_race();
     emu_thread_.call([on](EmuThread::Core& c) { c.set_race(on, EmuThread::timer_clock()); });
     status_ = emu_thread_.status();
     race_told_ = 0;
     settings_.race.enabled = on;
     save_settings();
-    if (!on) notify("Race mode off");
-    else notify(status_.loaded ? "Race mode on: the game restarted from power-on" : "Race mode on: the next game starts clean");
+    if (!on) {
+        bridge_.resume_after_race();
+        notify("Race mode off");
+    } else {
+        notify(status_.loaded ? "Race mode on: the game restarted from power-on" : "Race mode on: the next game starts clean");
+    }
 }
 
 auto App::draw_race_prompt() -> void {
@@ -1853,6 +1896,7 @@ auto App::draw_race_prompt() -> void {
         for (const speedrun::GuardInfo& g : speedrun::kGuards) {
             if (!speedrun::race_allows(true, g.id)) ImGui::BulletText("%.*s", static_cast<int>(g.label.size()), g.label.data());
         }
+        ImGui::BulletText("The automation bridge");
         ImGui::Spacing();
         ImGui::TextUnformatted("A run started now and finished in race mode is marked race verified.");
     } else {

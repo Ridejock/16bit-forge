@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "frontend/audio.hpp"
+#include "frontend/bridge.hpp"
 #include "frontend/emu_thread.hpp"
 #include "frontend/emulator.hpp"
 #include "frontend/game_window.hpp"
@@ -28,6 +29,7 @@ struct LaunchOptions {
     std::string filter;                          // overrides (and saves) View > Filter
     std::string screenshot;                      // with exit_after_frames: save the game window here (BMP)
     std::string record_audio;                    // record core + device audio to <stem>_core.wav / <stem>_device.wav
+    std::optional<int> bridge_port;              // --bridge-port; otherwise Settings::bridge.port (0 = off)
 };
 
 // PCSX2-style shell: an ImGui main window (menus, library, debug panels, status bar)
@@ -171,9 +173,10 @@ private:
     bool imgui_ready_ = false;
 
     GameWindow game_;
+    EmuThread emu_thread_;  // owns the Emulator and drives the AudioOutput
+    Bridge bridge_;         // destroyed first (declared after): its thread calls into emu_thread_
     std::vector<DisplayInfo> displays_;
     bool window_moved_ = false;  // a window event since the last remember_windows()
-    EmuThread emu_thread_;  // owns the Emulator and drives the AudioOutput
     EmuStatus status_;      // its last published status, refreshed every UI frame
     InputManager input_;
     Settings settings_;

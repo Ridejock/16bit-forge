@@ -38,7 +38,8 @@ are emulated at the instruction level rather than with game-specific hacks.
     Timing is NTSC. Keypad 1/8/2/3/5 are split, undo, skip, reset, and pause
   - race mode (Speedrun > Race mode, or F12) for leaderboard runs. Turning it on asks first,
     then restarts the game from power-on. Until it is off, cheats, memory freezes and edits,
-    rewind, the timeline, save states, fast-forward, frame advance, and timer pause are off.
+    rewind, the timeline, save states, fast-forward, frame advance, timer pause, and the
+    automation bridge are off.
     A run started and finished in race mode, with none of those used, is marked "race
     verified" in the timer and the overlay. Verified attempts are listed in a `.race` file
     beside the `.lss`, which stays a plain LiveSplit file. Each verified finish also writes
@@ -58,7 +59,10 @@ are emulated at the instruction level rather than with game-specific hacks.
     so a crash loses at most that much: 16bit Forge offers to recover it or discard it on the
     next start (movies under `movies/`) or when you record to or play that movie. Stop writes
     the `.bfm` whole.
-    Playing a movie made with another ROM or another emulator version asks first
+    Playing a movie made with another ROM or another emulator version asks first.
+    Playback can also check a SHA-1 of WRAM at the last frame (see the automation bridge):
+    the same emulator version, ROM and movie produce the same digest. That is a replay
+    check, not a claim about how the console behaves.
   - GPU renderer (Vulkan / Direct3D 12 / Metal through SDL_GPU) with filter shaders:
     nearest, sharp-bilinear, xBR, ScaleFX, CRT scanlines, CRT-Lottes (optional curvature),
     NTSC composite and S-Video signal simulation into a CRT (presets in `shaders/presets.ini`);
@@ -66,6 +70,10 @@ are emulated at the instruction level rather than with game-specific hacks.
   - integer scaling, 8:7 aspect, fullscreen game window
   - audio sync or video sync, volume and MSU-1 volume, WAV recording
   - log panel with per-component trace channels
+  - automation bridge (off unless you ask): `--bridge-port N` or `[bridge] port=` in the
+    settings file listens on `127.0.0.1` only. Another program can pause, step frames with
+    a held controller, read WRAM or SRAM, keep in-memory snapshots, hash WRAM, and record
+    or play a `.bfm`. Race mode closes it. See [docs/automation-bridge.md](docs/automation-bridge.md)
 - **Controllers** - keyboard and gamepads (hotplug, press-to-bind), Multitap (up to 5
   players), Mouse and Super Scope.
 
@@ -134,7 +142,10 @@ box):
 | Fullscreen | F11 (Esc leaves) | |
 
 Command line: `16bitForge [rom.sfc] [--renderer gpu|sdl] [--filter <preset>]
-[--screenshot out.bmp] [--exit-after-frames N] [--record-audio out.wav]`.
+[--screenshot out.bmp] [--exit-after-frames N] [--record-audio out.wav]
+[--bridge-port N]`. `N` is a port on this computer only (`127.0.0.1`); `0` leaves the
+bridge off. A port in the settings file (`[bridge] port=`) does the same when the flag
+is not given.
 
 ## Building
 

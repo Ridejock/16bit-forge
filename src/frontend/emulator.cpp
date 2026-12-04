@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -211,6 +212,7 @@ auto Emulator::run_frame() -> void {
         height_ = h;
     }
     if (system_->lagged()) lag_frames_++;
+    note_playback_wram_hash();
 }
 
 auto Emulator::lagged() const -> bool { return system_ && system_->lagged(); }
@@ -328,11 +330,13 @@ auto Emulator::apply_input(const speedrun::FrameInput& in) -> void {
 // ---- Movies ------------------------------------------------------------------------------------
 
 auto Emulator::record_movie(speedrun::MovieStart start, const std::string& path, const MovieMeta& meta) -> std::string {
+    clear_playback_wram_hash();
     if (!system_) return "no game is running";
     if (start == speedrun::MovieStart::SaveState && !speedrun::race_allows(race_, speedrun::Guard::SaveState)) {
         return speedrun::blocked_message(speedrun::Guard::SaveState);
     }
-    std::string why = stop_movie();
+    // Stop the open movie first. A failed write must not start another recording on top of it.
+    if (const std::string why = stop_movie(); !why.empty()) return why;
     speedrun::Movie m;
     m.id = speedrun::new_movie_id();
     m.start = start;
@@ -358,15 +362,16 @@ auto Emulator::record_movie(speedrun::MovieStart start, const std::string& path,
     pending_events_ = 0;
     start_journal();
     utils::Logger::info(utils::LogChannel::Rom, "Movie: recording %s to %s", std::string(speedrun::info(start).label).c_str(), path.c_str());
-    return why;
+    return {};
 }
 
 auto Emulator::play_movie(speedrun::Movie movie, const std::string& path) -> std::string {
+    clear_playback_wram_hash();
     if (!system_) return "no game is running";
     if (movie.start == speedrun::MovieStart::SaveState && !speedrun::race_allows(race_, speedrun::Guard::LoadState)) {
         return speedrun::blocked_message(speedrun::Guard::LoadState);
     }
-    if (const std::string why = stop_movie(); !why.empty()) utils::Logger::error(utils::LogChannel::Rom, "Movie: %s", why.c_str());
+    if (const std::string why = stop_movie(); !why.empty()) return why;
     flush_sram();
     if (movie.start == speedrun::MovieStart::PowerOn) {
         if (!boot(std::string(rom_path_), false)) return "could not restart " + rom_name_;
@@ -386,6 +391,7 @@ auto Emulator::play_movie(speedrun::Movie movie, const std::string& path) -> std
 }
 
 auto Emulator::stop_movie() -> std::string {
+    clear_playback_wram_hash();
     if (movie_mode_ == MovieMode::Off) return {};
     std::string why;
     // What was recorded since it opened is written (temp file + rename), then the journal goes.
@@ -477,6 +483,40 @@ auto Emulator::take_of(const speedrun::StateRef& ref, std::vector<speedrun::Fram
         return false;
     }
     frames.assign(journal.movie.frames.begin(), journal.movie.frames.begin() + ref.frame);
+    return true;
+}
+
+auto Emulator::wram_sha1_hex() -> std::string {
+    const std::span<uint8_t> wram = memory(debug::Region::Wram);
+    if (wram.empty()) return {};
+    return utils::sha1_hex(wram);
+}
+
+auto Emulator::clear_playback_wram_hash() -> void { playback_wram_ = {}; }
+
+auto Emulator::note_playback_wram_hash() -> void {
+    if (playback_wram_.expected.empty() || playback_wram_.checked || !movie_at_end()) return;
+    playback_wram_.actual = wram_sha1_hex();
+    playback_wram_.match = !playback_wram_.actual.empty() && playback_wram_.actual == playback_wram_.expected;
+    playback_wram_.checked = true;
+    utils::Logger::info(utils::LogChannel::Rom, "Playback WRAM hash %s", playback_wram_.match ? "matches" : "differs");
+}
+
+auto Emulator::set_playback_wram_hash(std::string_view expected) -> bool {
+    if (expected.empty()) {
+        clear_playback_wram_hash();
+        return true;
+    }
+    if (expected.size() != 40) return false;
+    std::string hex;
+    hex.reserve(40);
+    for (unsigned char c : expected) {
+        if (!std::isxdigit(c)) return false;
+        hex.push_back(static_cast<char>(std::tolower(c)));
+    }
+    playback_wram_ = {};
+    playback_wram_.expected = std::move(hex);
+    note_playback_wram_hash();  // a movie that is already over (no frames) is checked now
     return true;
 }
 

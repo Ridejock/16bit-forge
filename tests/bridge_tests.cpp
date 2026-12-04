@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: MIT
+// Automation bridge (frontend/bridge.hpp): command parsing, WRAM SHA-1 (including a movie
+// replay that must end on the same digest), in-memory snapshots, and the localhost listener.
+// Race mode refuses every command. Starting race mode while a client is connected stops
+// listening and drops the client. Headless, no ROM files.
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include "test_rom.hpp"
+#include "frontend/bridge.hpp"
+#include "frontend/emu_thread.hpp"
+#include "speedrun/movie.hpp"
+#include "utils/logging.hpp"
+#include "utils/sha1.hpp"
+
+#include <SDL3/SDL.h>
+
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace bitforge;
+using namespace bitforge::frontend;
+namespace fs = std::filesystem;
+
+namespace {
+
+int checks_failed = 0;
+
+#define CHECK(cond)                                                           \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            std::printf("\n    check failed: %s (line %d)", #cond, __LINE__); \
+            checks_failed++;                                                  \
+        }                                                                     \
+    } while (0)
+
+int scratch_n = 0;
+
+auto scratch_dir() -> fs::path {
+    const fs::path dir = fs::temp_directory_path() / ("bitforge_bridge_" + std::to_string(scratch_n++));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    return dir;
+}
+
+struct Harness {
+    fs::path dir;
+    Emulator emu;
+    BridgeMarks marks;
+    BridgeEnv env{"16bit Forge test", "bridge-test"};
+
+    Harness() : dir(scratch_dir()) {
+        emu.set_data_dir(dir.string());
+        CHECK(emu.load(test_rom::write_test_rom(7)));
+    }
+
+    auto run(std::string_view line) -> BridgeReply { return bridge_execute(emu, marks, line, env); }
+};
+
+auto hex_of(std::span<const uint8_t> bytes) -> std::string {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(bytes.size() * 2, '0');
+    for (size_t i = 0; i < bytes.size(); i++) {
+        out[i * 2] = kHex[bytes[i] >> 4];
+        out[i * 2 + 1] = kHex[bytes[i] & 0x0F];
+    }
+    return out;
+}
+
+auto digest_of(std::string_view reply) -> std::string {
+    constexpr std::string_view kOk = "OK ";
+    if (reply.rfind(kOk, 0) != 0 || reply.size() < kOk.size() + 40) return {};
+    return std::string(reply.substr(kOk.size(), 40));
+}
+
+// ---- parsing --------------------------------------------------------------------------------
+
+auto test_parse() -> void {
+    const char* ok[] = {
+        "hello",
+        "HELLO\r",
+        "pause",
+        "frames",
+        "step 1",
+        "step 216000 p1=B+Right p2=0",
+        "step 2 p1=b+right p2=0x10",
+        "step 1 p1=0 p2=-",
+        "ram wram 0 1",
+        "ram WRAM 0x10 16",
+        "ram sram 0 4096",
+        "wram_hash",
+        "save 0",
+        "save door",
+        "load attempt-2",
+        "free A_B",
+        "stop",
+        "reset",
+        "power",
+        "quit",
+    };
+    for (const char* line : ok) CHECK(bridge_command_error(line).empty());
+
+    CHECK(bridge_command_error("record run.bfm").empty());
+    CHECK(bridge_command_error("record_state my run.bfm").empty());
+    CHECK(bridge_command_error("play path/to/run.bfm").empty());
+    CHECK(bridge_command_error("play hash 0123456789abcdef0123456789abcdef01234567 path/to/my run.bfm").empty());
+    CHECK(bridge_command_error("play hash AABBCCDDEEFF00112233445566778899AABBCCDD x.bfm").empty());
+
+    CHECK(bridge_command_error("") == "empty");
+    CHECK(bridge_command_error("   ") == "empty");
+    CHECK(bridge_command_error("nope") == "unknown command");
+    CHECK(bridge_command_error("hello there") == "unexpected argument");
+    CHECK(bridge_command_error("step") == "bad frame count");
+    CHECK(bridge_command_error("step 0") == "bad frame count");
+    CHECK(bridge_command_error("step 216001") == "bad frame count");
+    CHECK(bridge_command_error("step -1") == "bad frame count");
+    CHECK(bridge_command_error("step 1 p1=Nope") == "unknown button Nope");
+    CHECK(bridge_command_error("step 1 p1=") == "bad buttons");
+    CHECK(bridge_command_error("step 1 p3=B") == "unknown argument");
+    CHECK(bridge_command_error("step 1 p1=B p1=A") == "repeated p1");
+    CHECK(bridge_command_error("ram") == "bad region");
+    CHECK(bridge_command_error("ram vram 0 1") == "bad region");
+    CHECK(bridge_command_error("ram wram 0") == "bad length");
+    CHECK(bridge_command_error("ram wram -1 1") == "bad offset");
+    CHECK(bridge_command_error("ram wram 0 0") == "bad length");
+    CHECK(bridge_command_error("ram wram 0 4097") == "bad length");
+    CHECK(bridge_command_error("save") == "bad id");
+    CHECK(bridge_command_error("save ../x") == "bad id");
+    CHECK(bridge_command_error("save has space") == "unexpected argument");
+    CHECK(bridge_command_error("play") == "missing path");
+    CHECK(bridge_command_error("play hash zz file.bfm") == "hash must be 40 hex digits");
+    CHECK(bridge_command_error("play hash 0123456789abcdef0123456789abcdef01234567") == "missing path");
+    CHECK(bridge_command_error("record") == "missing path");
+}
+
+// ---- commands, hash, movies, race ------------------------------------------------------------
+
+auto test_commands_and_hash() -> void {
+    const std::string abc = "abc";
+    const auto abc_bytes = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(abc.data()), abc.size());
+    CHECK(utils::sha1_hex(abc_bytes) == "a9993e364706816aba3e25717850c26c9cd0d89d");
+
+    {
+        Emulator bare;
+        BridgeMarks marks;
+        BridgeEnv env{"16bit Forge test", ""};
+        CHECK(bare.wram_sha1_hex().empty());
+        CHECK(!bare.set_playback_wram_hash("zz"));
+        CHECK(bare.set_playback_wram_hash(""));
+        CHECK(bridge_execute(bare, marks, "hello", env).line == "OK 16bit Forge test bridge 1");
+        CHECK(bridge_execute(bare, marks, "step 1", env).line == "ERR no game");
+        CHECK(bridge_execute(bare, marks, "quit", env).line == "OK bye");
+        CHECK(bridge_execute(bare, marks, "quit", env).close);
+    }
+
+    Harness boot;
+    const std::string boot_hash = digest_of(boot.run("wram_hash").line);
+    CHECK(boot_hash.size() == 40);
+    {
+        Harness again;
+        CHECK(digest_of(again.run("wram_hash").line) == boot_hash);  // same ROM, just booted
+    }
+
+    Harness h;
+    CHECK(h.run("").line == "ERR empty");
+    CHECK(h.run("   ").line == "ERR empty");
+    CHECK(h.run("frames").line.rfind("OK frame=0 ", 0) == 0);
+    CHECK(h.run("pause").line.rfind("OK paused frame=0 ", 0) == 0);
+    CHECK(h.run("step 30 p1=B").line.find("frame=30 ") != std::string::npos);
+
+    const std::string mid = h.run("wram_hash").line;
+    const std::string mid_hash = digest_of(mid);
+    CHECK(mid_hash.size() == 40 && mid_hash != boot_hash);
+    const std::span<uint8_t> wram = h.emu.memory(debug::Region::Wram);
+    CHECK(wram.size() == 128 * 1024);
+    CHECK(mid_hash == utils::sha1_hex(wram));  // the whole region, the existing SHA-1
+
+    const auto ram = h.run("ram wram 0 4");
+    CHECK(ram.line == "OK " + hex_of(std::span<const uint8_t>(wram.data(), 4)));
+    CHECK(h.run("ram wram 0x0 1").line.size() == 5);
+    CHECK(h.run("ram wram 0 4097").line == "ERR bad length");
+    CHECK(h.run("ram sram 0 1").line == "ERR no sram");
+    CHECK(h.run("ram wram 0x1FFF0 32").line == "ERR out of range");
+
+    const std::string saved = h.run("wram_hash").line;
+    CHECK(h.run("save door").line == "OK saved door");
+    CHECK(h.run("save 1").line == "OK saved 1");
+    CHECK(h.run("step 8 p1=Right").line.find("frame=38 ") != std::string::npos);
+    CHECK(h.run("wram_hash").line != saved);
+    CHECK(h.run("load door").line.rfind("OK loaded door frame=", 0) == 0);
+    CHECK(h.run("wram_hash").line == saved);
+    CHECK(h.run("free door").line == "OK freed door");
+    CHECK(h.run("load door").line == "ERR unknown snapshot");
+    CHECK(h.run("load 1").line.rfind("OK loaded 1 frame=", 0) == 0);
+    CHECK(h.run("free missing").line == "ERR unknown snapshot");
+
+    CHECK(h.run("step 4").line.find("frame=") != std::string::npos);
+    const std::string ram_before_reset = h.run("ram wram 0 1").line;
+    CHECK(h.run("reset").line.rfind("OK reset frame=0 ", 0) == 0);
+    CHECK(h.run("ram wram 0 1").line == ram_before_reset);  // reset keeps work RAM
+    CHECK(h.run("frames").line.rfind("OK frame=0 ", 0) == 0);
+    CHECK(h.run("power").line.rfind("OK power frame=0 ", 0) == 0);
+    CHECK(h.run("ram wram 0 1").line == "OK 55");  // power-on fill, not the bytes reset kept
+    CHECK(h.run("frames").line.rfind("OK frame=0 ", 0) == 0);
+    CHECK(h.run("step 3 p1=Start").line.find("frame=3 ") != std::string::npos);
+    CHECK(h.run("power").line.rfind("OK power frame=0 ", 0) == 0);
+
+    const fs::path movie_path = h.dir / "my run.bfm";
+    CHECK(h.run("record " + movie_path.string()).line == "OK recording " + movie_path.string());
+    CHECK(h.run("step 1 p1=B+Right").line.find("movie=recording") != std::string::npos);
+    CHECK(h.run("step 1 p2=A").line.find("movie=recording") != std::string::npos);
+    CHECK(h.run("step 20 p1=0").line.find("frame=22 ") != std::string::npos);
+    CHECK(h.run("stop").line == "OK stopped frames=22");
+
+    speedrun::Movie movie;
+    CHECK(speedrun::read_movie(movie_path.string(), movie).empty());
+    CHECK(movie.frames.size() == 22);
+    CHECK(movie.start == speedrun::MovieStart::PowerOn);
+    CHECK(movie.frames[0].ports[0].words[0] == static_cast<uint16_t>(0x8000 | 0x0100));
+    CHECK(movie.frames[0].ports[1].words[0] == 0);
+    CHECK(movie.frames[1].ports[0].words[0] == 0);
+    CHECK(movie.frames[1].ports[1].words[0] == 0x0080);
+
+    const std::string recorded = digest_of(h.run("wram_hash").line);
+    CHECK(recorded.size() == 40);
+    const std::string matched = h.run("play hash " + recorded + " " + movie_path.string()).line;
+    CHECK(matched.rfind("OK match ", 0) == 0);
+    CHECK(matched.find("wram_hash=" + recorded) != std::string::npos);
+    CHECK(matched.find("movie=end") != std::string::npos);
+    CHECK(h.emu.playback_wram_hash().checked && h.emu.playback_wram_hash().match);
+
+    std::string upper = recorded;
+    for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    CHECK(h.run("play hash " + upper + " " + movie_path.string()).line.rfind("OK match ", 0) == 0);
+
+    std::string wrong = recorded;
+    wrong[0] = wrong[0] == 'a' ? 'b' : 'a';
+    const std::string mismatch = h.run("play hash " + wrong + " " + movie_path.string()).line;
+    CHECK(mismatch.rfind("ERR mismatch ", 0) == 0);
+    CHECK(mismatch.find("wram_hash=" + recorded) != std::string::npos);
+    CHECK(mismatch.find("expected=" + wrong) != std::string::npos);
+    CHECK(!h.emu.playback_wram_hash().match && h.emu.playback_wram_hash().checked);
+
+    // Past the end of the movie, step does not invent a live frame.
+    const uint64_t at_end = h.emu.frame_count();
+    CHECK(h.run("step 5 p1=B").line.find("movie=end") != std::string::npos);
+    CHECK(h.emu.frame_count() == at_end);
+    CHECK(h.run("stop").line.rfind("OK stopped frames=22", 0) == 0);
+    CHECK(h.run("play " + (h.dir / "missing.bfm").string()).line.rfind("ERR ", 0) == 0);
+
+    {
+        // The previous movie cannot be written (its path is a folder). Recording must not start.
+        const fs::path blocked = h.dir / "blocked.bfm";
+        CHECK(h.run("record " + blocked.string()).line.rfind("OK recording ", 0) == 0);
+        CHECK(h.run("step 2 p1=A").line.find("movie=recording") != std::string::npos);
+        std::error_code ec;
+        fs::remove(blocked, ec);
+        fs::create_directories(blocked);
+        const BridgeReply again = h.run("record " + (h.dir / "next.bfm").string());
+        CHECK(again.line.rfind("ERR could not write ", 0) == 0);
+        CHECK(h.emu.movie_mode() == MovieMode::Off);
+        fs::remove_all(blocked, ec);
+    }
+
+    const fs::path state_movie = h.dir / "from-state.bfm";
+    CHECK(h.run("step 2").line.find("frame=") != std::string::npos);
+    CHECK(h.run("record_state " + state_movie.string()).line.rfind("OK recording ", 0) == 0);
+    CHECK(h.emu.movie().start == speedrun::MovieStart::SaveState);
+    CHECK(h.run("step 1 p1=A").line.find("movie=recording") != std::string::npos);
+    CHECK(h.run("stop").line == "OK stopped frames=1");
+
+    h.emu.set_race(true);
+    CHECK(h.emu.frame_count() == 0);  // race mode powers on
+    const char* refused[] = {"hello", "pause", "frames", "step 1", "ram wram 0 1", "wram_hash", "save a",
+                             "load 1", "free 1", "record x.bfm", "stop", "play x.bfm", "reset", "power", "quit", "nope"};
+    for (const char* line : refused) {
+        const BridgeReply reply = h.run(line);
+        CHECK(reply.line == "ERR race mode");
+        CHECK(!reply.close);
+    }
+    CHECK(h.emu.frame_count() == 0);  // nothing stepped
+    h.emu.set_race(false);
+    CHECK(h.run("hello").line == "OK 16bit Forge test bridge 1");
+    CHECK(h.run("nope").line == "ERR unknown command");
+}
+
+// ---- listener --------------------------------------------------------------------------------
+
+#ifdef _WIN32
+using Sock = SOCKET;
+constexpr Sock kBadSock = INVALID_SOCKET;
+#else
+using Sock = int;
+constexpr Sock kBadSock = -1;
+#endif
+
+auto close_sock(Sock fd) -> void {
+    if (fd == kBadSock) return;
+#ifdef _WIN32
+    closesocket(fd);
+#else
+    ::close(fd);
+#endif
+}
+
+struct Client {
+    Sock fd = kBadSock;
+
+    ~Client() { close_sock(fd); }
+
+    auto connect_to(int port) -> bool {
+        close_sock(fd);
+        fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (fd == kBadSock) return false;
+        // Non-blocking connect with a short wait. A blocking connect to a socket
+        // that is shutting down can sit until the TCP timeout (long enough to
+        // blow the CI limit) instead of refusing.
+#ifdef _WIN32
+        u_long on = 1;
+        ioctlsocket(fd, FIONBIO, &on);
+#else
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#endif
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        if (inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1) {
+            close_sock(fd);
+            fd = kBadSock;
+            return false;
+        }
+        const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        if (rc != 0) {
+#ifdef _WIN32
+            const int err = WSAGetLastError();
+            const bool pending = err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+#else
+            const bool pending = errno == EINPROGRESS || errno == EWOULDBLOCK;
+#endif
+            if (!pending) {
+                close_sock(fd);
+                fd = kBadSock;
+                return false;
+            }
+            fd_set writable;
+            fd_set errors;
+            FD_ZERO(&writable);
+            FD_ZERO(&errors);
+            FD_SET(fd, &writable);
+            FD_SET(fd, &errors);
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 500000;
+#ifdef _WIN32
+            const int ready = ::select(0, nullptr, &writable, &errors, &tv);
+#else
+            const int ready = ::select(static_cast<int>(fd) + 1, nullptr, &writable, &errors, &tv);
+#endif
+            int so_error = 0;
+            socklen_t so_len = sizeof(so_error);
+            if (ready <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_error), &so_len) != 0 || so_error != 0) {
+                close_sock(fd);
+                fd = kBadSock;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    auto send_line(std::string line) -> bool {
+        line.push_back('\n');
+        size_t sent = 0;
+        while (sent < line.size()) {
+#ifdef _WIN32
+            const int n = ::send(fd, line.data() + sent, static_cast<int>(line.size() - sent), 0);
+            const bool blocked = n < 0 && WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+            const int n = static_cast<int>(::send(fd, line.data() + sent, line.size() - sent, MSG_NOSIGNAL));
+            const bool blocked = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+#endif
+            if (n > 0) {
+                sent += static_cast<size_t>(n);
+                continue;
+            }
+            if (!blocked) return false;
+            fd_set writable;
+            FD_ZERO(&writable);
+            FD_SET(fd, &writable);
+            timeval tv{};
+            tv.tv_sec = 2;
+#ifdef _WIN32
+            if (::select(0, nullptr, &writable, nullptr, &tv) <= 0) return false;
+#else
+            if (::select(static_cast<int>(fd) + 1, nullptr, &writable, nullptr, &tv) <= 0) return false;
+#endif
+        }
+        return true;
+    }
+
+    auto read_line() -> std::optional<std::string> {
+        std::string pending;
+        while (pending.find('\n') == std::string::npos) {
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(fd, &readable);
+            timeval tv{};
+            tv.tv_sec = 2;
+#ifdef _WIN32
+            const int ready = ::select(0, &readable, nullptr, nullptr, &tv);
+#else
+            const int ready = ::select(static_cast<int>(fd) + 1, &readable, nullptr, nullptr, &tv);
+#endif
+            if (ready <= 0) return std::nullopt;
+            char buf[512];
+#ifdef _WIN32
+            const int n = ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0);
+#else
+            const int n = static_cast<int>(::recv(fd, buf, sizeof(buf), 0));
+#endif
+            if (n == 0) return std::nullopt;
+            if (n < 0) {
+#ifdef _WIN32
+                const int err = WSAGetLastError();
+                if (err == WSAEWOULDBLOCK) continue;
+#else
+                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+#endif
+                return std::nullopt;
+            }
+            pending.append(buf, buf + n);
+            if (pending.size() > 100000) return std::nullopt;
+        }
+        std::string line = pending.substr(0, pending.find('\n'));
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        return line;
+    }
+
+    auto command(std::string line) -> std::string {
+        if (!send_line(std::move(line))) return {};
+        const auto reply = read_line();
+        return reply ? *reply : std::string();
+    }
+};
+
+auto free_port() -> int {
+    const Sock fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == kBadSock) return 0;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close_sock(fd);
+        return 0;
+    }
+    socklen_t len = sizeof(addr);
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        close_sock(fd);
+        return 0;
+    }
+    const int port = ntohs(addr.sin_port);
+    close_sock(fd);
+    return port;
+}
+
+auto wait_until(const std::function<bool()>& ready) -> bool {
+    for (int i = 0; i < 100; i++) {
+        if (ready()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+
+auto test_listener() -> void {
+#ifdef _WIN32
+    WSADATA data{};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &data) == 0);
+#endif
+    {
+        EmuThread idle;
+        Bridge off;
+        CHECK(off.start(idle, 0, {}, false));
+        CHECK(!off.listening());
+        CHECK(!off.start(idle, 70000, {}, false));
+        CHECK(!off.start(idle, -1, {}, false));
+    }
+
+    CHECK(SDL_Init(0));
+    const fs::path dir = scratch_dir();
+    const std::string rom = test_rom::write_test_rom(8);
+    EmuThread thread;
+    thread.core().emu.set_data_dir(dir.string());
+    CHECK(thread.core().emu.load(rom));
+    thread.core().state = RunState::Paused;
+    thread.start();
+
+    const int port = free_port();
+    CHECK(port > 0);
+    Bridge bridge;
+    const BridgeEnv env{"16bit Forge test", "bridge-test"};
+    // Race mode already on: the port is configured, but nothing accepts yet.
+    CHECK(bridge.start(thread, port, env, true));
+    CHECK(bridge.suspended());
+    CHECK(!bridge.listening());
+    {
+        Client early;
+        CHECK(!early.connect_to(port));
+    }
+
+    thread.call([](EmuThread::Core& core) { core.state = RunState::Running; });
+    bridge.resume_after_race();
+    CHECK(wait_until([&] { return bridge.listening(); }));
+    const uint64_t at_listen = thread.call([](EmuThread::Core& core) { return core.emu.frame_count(); });
+    const bool paused_at_listen = thread.call([](EmuThread::Core& core) { return core.state == RunState::Paused; });
+    CHECK(paused_at_listen);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const uint64_t still_listening = thread.call([](EmuThread::Core& core) { return core.emu.frame_count(); });
+    CHECK(still_listening == at_listen);
+    Client client;
+    CHECK(wait_until([&] { return client.connect_to(port); }));
+    CHECK(wait_until([&] { return bridge.client_connected(); }));
+
+    // A command pauses a running core, on the emulation thread.
+    thread.call([](EmuThread::Core& core) { core.state = RunState::Running; });
+    const std::string hello = client.command("hello");
+    CHECK(hello == "OK 16bit Forge test bridge 1");
+    const bool paused = thread.call([](EmuThread::Core& core) { return core.state == RunState::Paused; });
+    CHECK(paused);
+
+    const uint64_t before = thread.call([](EmuThread::Core& core) { return core.emu.frame_count(); });
+    const std::string stepped = client.command("step 4 p1=B");
+    const uint64_t after = thread.call([](EmuThread::Core& core) { return core.emu.frame_count(); });
+    CHECK(after == before + 4);
+    CHECK(stepped.find("frame=" + std::to_string(after)) != std::string::npos);
+    thread.wait_frame(EmuThread::kFrameNs * 8);
+    CHECK(thread.take_frame());
+    CHECK(thread.frame().frame == after);
+    CHECK(client.command("") == "ERR empty");
+    thread.call([](EmuThread::Core& core) { core.state = RunState::Running; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const uint64_t held = thread.call([](EmuThread::Core& core) { return core.emu.frame_count(); });
+    CHECK(held == after);
+    const std::string hashed = client.command("wram_hash");
+    CHECK(hashed.rfind("OK ", 0) == 0 && digest_of(hashed).size() == 40);
+
+    // Race mode drops the client and stops listening. The flag is visible at once;
+    // the listen socket closes on the bridge thread, so connect is retried until it fails.
+    bridge.suspend_for_race();
+    CHECK(bridge.suspended());
+    CHECK(!bridge.listening());
+    CHECK(!client.read_line());
+    CHECK(wait_until([&] { return !bridge.client_connected(); }));
+    bool refused = false;
+    for (int i = 0; i < 50; i++) {
+        Client again;
+        if (!again.connect_to(port)) {
+            refused = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(refused);
+
+    bridge.resume_after_race();
+    CHECK(wait_until([&] { return bridge.listening(); }));
+    Client after_race;
+    CHECK(wait_until([&] { return after_race.connect_to(port); }));
+    CHECK(after_race.command("hello").rfind("OK ", 0) == 0);
+    // Race mode on the core, without going through the UI: the next command is refused
+    // and the connection closes. App::set_race does this suspend itself before the restart.
+    thread.call([](EmuThread::Core& core) { core.emu.set_race(true); });
+    CHECK(after_race.command("frames") == "ERR race mode");
+    const uint64_t raced = thread.call([](EmuThread::Core& core) { return core.emu.frame_count(); });
+    CHECK(raced == 0);
+
+    bridge.stop();
+    thread.stop();
+    SDL_Quit();
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+}  // namespace
+
+int main() {
+    utils::Logger::set_level(utils::LogLevel::Error);
+    const struct {
+        const char* name;
+        void (*fn)();
+    } tests[] = {
+        {"Protocol: commands and rejected lines", test_parse},
+        {"WRAM hash, snapshots, movies, race mode", test_commands_and_hash},
+        {"Listener: loopback, pause, race disconnect", test_listener},
+    };
+    int failed = 0;
+    for (const auto& t : tests) {
+        const int before = checks_failed;
+        std::printf("  %-58s", t.name);
+        t.fn();
+        const bool ok = checks_failed == before;
+        failed += ok ? 0 : 1;
+        std::printf("%s\n", ok ? " PASS" : "\n  FAIL");
+    }
+    const int count = static_cast<int>(std::size(tests));
+    std::printf("=== Results: %d passed, %d failed ===\n", count - failed, failed);
+    return failed == 0 ? 0 : 1;
+}
