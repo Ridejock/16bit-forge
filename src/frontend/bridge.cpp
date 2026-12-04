@@ -567,7 +567,8 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         const int w = emu.width();
         const int h = emu.height();
         if (!pixels || w < 1 || h < 1) return err_line("no picture");
-        // The picture already on screen. No frame runs, so the machine and its hash stay put.
+        // The core's picture for the frame already showing, not the game window
+        // (no shader, no overlay). No frame runs, so the machine and its hash stay put.
         if (!write_png(cmd.path, pixels, w, h)) return err_line("could not write " + cmd.path);
         return ok_line("shot " + cmd.path + " frame=" + std::to_string(emu.frame_count()) + " width=" + std::to_string(w) +
                        " height=" + std::to_string(h));
