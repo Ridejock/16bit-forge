@@ -4,7 +4,19 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace bitforge::frontend {
 
@@ -66,6 +78,45 @@ auto zlib_store(const uint8_t* raw, size_t size) -> std::vector<uint8_t> {
     return out;
 }
 
+auto path_from_utf8(std::string_view utf8) -> std::filesystem::path {
+#ifdef _WIN32
+    if (utf8.empty()) return {};
+    const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (chars <= 0) return {};
+    std::wstring wide(static_cast<size_t>(chars), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), wide.data(), chars) != chars) {
+        return {};
+    }
+    return std::filesystem::path(wide);
+#else
+    return std::filesystem::path(utf8);
+#endif
+}
+
+auto remove_file(const std::filesystem::path& path) -> void {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+// Same directory as the destination, so the replace stays on one filesystem.
+auto replace_file(const std::filesystem::path& from, const std::filesystem::path& to) -> bool {
+#ifdef _WIN32
+    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) == 0) {
+        remove_file(from);
+        return false;
+    }
+    return true;
+#else
+    std::error_code ec;
+    std::filesystem::rename(from, to, ec);
+    if (ec) {
+        remove_file(from);
+        return false;
+    }
+    return true;
+#endif
+}
+
 }  // namespace
 
 auto write_png(const std::string& path, const uint32_t* pixels, int width, int height) -> bool {
@@ -104,10 +155,29 @@ auto write_png(const std::string& path, const uint32_t* pixels, int width, int h
     chunk(file, "IDAT", z.data(), z.size());
     chunk(file, "IEND", ihdr, 0);
 
-    std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
-    return static_cast<bool>(out);
+    const std::filesystem::path dest = path_from_utf8(path);
+    if (dest.empty()) return false;
+    std::filesystem::path tmp = dest;
+    tmp += ".tmp";
+    {
+        // The destination is not opened until the temp file is complete, so a failed
+        // write cannot truncate a picture that is already there.
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+        out.flush();
+        if (!out) {
+            out.close();
+            remove_file(tmp);
+            return false;
+        }
+        out.close();
+        if (!out) {
+            remove_file(tmp);
+            return false;
+        }
+    }
+    return replace_file(tmp, dest);
 }
 
 }  // namespace bitforge::frontend

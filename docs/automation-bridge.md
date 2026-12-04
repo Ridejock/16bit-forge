@@ -129,14 +129,20 @@ The bridge does not write memory.
 
 ### Picture
 
-`shot <path>` writes the picture the game window is showing, with no border and no
-scaling, as a PNG. The size is the picture's own size. The path is the rest of the
-line, so it may contain spaces. The command does not run any frames. The machine and
-the work-RAM hash are unchanged. It is refused in race mode, like every other command.
+`shot <path>` writes a PNG of the emulator's own picture: the pixels the core
+produced for the frame the machine is already on. It is not a capture of the game
+window. There is no border, no scaling, no shader and no text drawn over the
+picture. `width` and `height` are that picture's own size.
+
+The path is the rest of the line, so it may contain spaces. The command does not
+run any frames. The machine and the work-RAM hash are unchanged. It is refused in
+race mode, like every other command.
 
 ```text
 OK shot path/to/my shot.png frame=120 width=256 height=224
 ```
+
+`frame` is the frame already showing. The command does not advance it.
 
 ### Snapshots
 

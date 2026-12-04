@@ -524,11 +524,43 @@ auto test_shot() -> void {
     CHECK(bytes[kRgb + 1] == static_cast<uint8_t>(px >> 8));
     CHECK(bytes[kRgb + 2] == static_cast<uint8_t>(px));
 
+    const fs::path keep = h.dir / "keep.png";
+    {
+        std::ofstream marker(keep, std::ios::binary | std::ios::trunc);
+        marker << "KEEPME";
+    }
+    const std::string keep_reply = h.run("shot " + keep.string()).line;
+    CHECK(keep_reply.rfind("OK shot " + keep.string() + " frame=", 0) == 0);
+    const std::vector<uint8_t> replaced = read_all(keep);
+    CHECK(replaced.size() > 8 && replaced[0] == 0x89 && replaced[1] == 'P');
+    fs::path keep_tmp = keep;
+    keep_tmp += ".tmp";
+    CHECK(!fs::exists(keep_tmp));
+
     const fs::path blocked = h.dir / "blocked.png";
     fs::create_directories(blocked);
     CHECK(h.run("shot " + blocked.string()).line == "ERR could not write " + blocked.string());
+    CHECK(fs::is_directory(blocked));
+    fs::path blocked_tmp = blocked;
+    blocked_tmp += ".tmp";
+    CHECK(!fs::exists(blocked_tmp));
     CHECK(h.emu.frame_count() == frame);
     CHECK(h.emu.wram_sha1_hex() == hash);
+
+    const fs::path cafe = h.dir / fs::path(std::u8string(u8"caf\u00e9.png"));
+    const std::u8string cafe_u8 = cafe.u8string();
+    const std::string cafe_utf8(reinterpret_cast<const char*>(cafe_u8.data()), cafe_u8.size());
+    const std::string cafe_reply = h.run("shot " + cafe_utf8).line;
+    CHECK(cafe_reply == "OK shot " + cafe_utf8 + " frame=" + std::to_string(frame) + " width=" + std::to_string(w) +
+                            " height=" + std::to_string(height));
+    CHECK(fs::is_regular_file(cafe));
+    const std::vector<uint8_t> cafe_bytes = read_all(cafe);
+    CHECK(cafe_bytes.size() > 8 && cafe_bytes[0] == 0x89 && cafe_bytes[1] == 'P');
+    fs::path cafe_tmp = cafe;
+    cafe_tmp += ".tmp";
+    CHECK(!fs::exists(cafe_tmp));
+    CHECK(h.emu.frame_count() == frame);
+    CHECK(same_state(h.emu.save_snapshot(), state));
 }
 
 // ---- listener --------------------------------------------------------------------------------
