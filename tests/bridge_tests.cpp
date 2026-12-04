@@ -11,7 +11,10 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -308,23 +311,58 @@ struct Client {
         close_sock(fd);
         fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (fd == kBadSock) return false;
+        // Non-blocking connect with a short wait. A blocking connect to a socket
+        // that is shutting down can sit until the TCP timeout (long enough to
+        // blow the CI limit) instead of refusing.
 #ifdef _WIN32
-        const DWORD timeout_ms = 2000;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+        u_long on = 1;
+        ioctlsocket(fd, FIONBIO, &on);
 #else
-        const timeval timeout{2, 0};
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 #endif
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(static_cast<uint16_t>(port));
-        if (inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1 ||
-            ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        if (inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1) {
             close_sock(fd);
             fd = kBadSock;
             return false;
+        }
+        const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        if (rc != 0) {
+#ifdef _WIN32
+            const int err = WSAGetLastError();
+            const bool pending = err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+#else
+            const bool pending = errno == EINPROGRESS || errno == EWOULDBLOCK;
+#endif
+            if (!pending) {
+                close_sock(fd);
+                fd = kBadSock;
+                return false;
+            }
+            fd_set writable;
+            fd_set errors;
+            FD_ZERO(&writable);
+            FD_ZERO(&errors);
+            FD_SET(fd, &writable);
+            FD_SET(fd, &errors);
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 500000;
+#ifdef _WIN32
+            const int ready = ::select(0, nullptr, &writable, &errors, &tv);
+#else
+            const int ready = ::select(static_cast<int>(fd) + 1, nullptr, &writable, &errors, &tv);
+#endif
+            int so_error = 0;
+            socklen_t so_len = sizeof(so_error);
+            if (ready <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_error), &so_len) != 0 || so_error != 0) {
+                close_sock(fd);
+                fd = kBadSock;
+                return false;
+            }
         }
         return true;
     }
@@ -335,11 +373,26 @@ struct Client {
         while (sent < line.size()) {
 #ifdef _WIN32
             const int n = ::send(fd, line.data() + sent, static_cast<int>(line.size() - sent), 0);
+            const bool blocked = n < 0 && WSAGetLastError() == WSAEWOULDBLOCK;
 #else
             const int n = static_cast<int>(::send(fd, line.data() + sent, line.size() - sent, MSG_NOSIGNAL));
+            const bool blocked = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
 #endif
-            if (n <= 0) return false;
-            sent += static_cast<size_t>(n);
+            if (n > 0) {
+                sent += static_cast<size_t>(n);
+                continue;
+            }
+            if (!blocked) return false;
+            fd_set writable;
+            FD_ZERO(&writable);
+            FD_SET(fd, &writable);
+            timeval tv{};
+            tv.tv_sec = 2;
+#ifdef _WIN32
+            if (::select(0, nullptr, &writable, nullptr, &tv) <= 0) return false;
+#else
+            if (::select(static_cast<int>(fd) + 1, nullptr, &writable, nullptr, &tv) <= 0) return false;
+#endif
         }
         return true;
     }
@@ -347,13 +400,33 @@ struct Client {
     auto read_line() -> std::optional<std::string> {
         std::string pending;
         while (pending.find('\n') == std::string::npos) {
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(fd, &readable);
+            timeval tv{};
+            tv.tv_sec = 2;
+#ifdef _WIN32
+            const int ready = ::select(0, &readable, nullptr, nullptr, &tv);
+#else
+            const int ready = ::select(static_cast<int>(fd) + 1, &readable, nullptr, nullptr, &tv);
+#endif
+            if (ready <= 0) return std::nullopt;
             char buf[512];
 #ifdef _WIN32
             const int n = ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0);
 #else
             const int n = static_cast<int>(::recv(fd, buf, sizeof(buf), 0));
 #endif
-            if (n <= 0) return std::nullopt;
+            if (n == 0) return std::nullopt;
+            if (n < 0) {
+#ifdef _WIN32
+                const int err = WSAGetLastError();
+                if (err == WSAEWOULDBLOCK) continue;
+#else
+                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+#endif
+                return std::nullopt;
+            }
             pending.append(buf, buf + n);
             if (pending.size() > 100000) return std::nullopt;
         }

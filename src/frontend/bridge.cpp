@@ -11,8 +11,11 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -87,6 +90,51 @@ auto sock_recv(Sock fd, char* data, size_t size) -> int {
 #else
     return static_cast<int>(::recv(fd, data, size, 0));
 #endif
+}
+
+// shutdown() does not wake a thread blocked in accept() on Windows, so the
+// listener never blocks in accept or recv. It waits in select and notices
+// stop / race mode on its own.
+auto set_nonblocking(Sock fd) -> void {
+#ifdef _WIN32
+    u_long on = 1;
+    ioctlsocket(fd, FIONBIO, &on);
+#else
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#endif
+}
+
+auto io_blocked() -> bool {
+#ifdef _WIN32
+    const int err = WSAGetLastError();
+    return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS;
+#endif
+}
+
+// 1 when `fd` is ready, 0 on timeout, -1 on error.
+auto wait_socket(Sock fd, bool write, int timeout_ms) -> int {
+    if (!sock_ok(fd)) return -1;
+    fd_set bits;
+    fd_set errs;
+    FD_ZERO(&bits);
+    FD_ZERO(&errs);
+    FD_SET(fd, &bits);
+    FD_SET(fd, &errs);
+    timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+#ifdef _WIN32
+    const int ready = ::select(0, write ? nullptr : &bits, write ? &bits : nullptr, &errs, &tv);
+#else
+    const int ready = ::select(static_cast<int>(fd) + 1, write ? nullptr : &bits, write ? &bits : nullptr, &errs, &tv);
+#endif
+    if (ready < 0) return -1;
+    if (ready == 0) return 0;
+    if (FD_ISSET(fd, &errs) && !FD_ISSET(fd, &bits)) return -1;
+    return 1;
 }
 
 auto lower_copy(std::string_view text) -> std::string {
@@ -518,18 +566,29 @@ auto write_line(Sock fd, std::string_view text) -> bool {
     std::string line(text);
     line.push_back('\n');
     size_t sent = 0;
+    int waits = 0;
     while (sent < line.size()) {
         const int n = sock_send(fd, line.data() + sent, line.size() - sent);
-        if (n <= 0) return false;
-        sent += static_cast<size_t>(n);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && io_blocked() && waits < 10 && wait_socket(fd, true, 100) > 0) {
+            waits++;
+            continue;
+        }
+        return false;
     }
     return true;
 }
 
-// One line without the newline, or nullopt on disconnect / a line past kBridgeMaxLine.
-auto read_line(Sock fd, std::string& pending, bool& too_long) -> std::optional<std::string> {
+// One line without the newline. nullopt on disconnect, stop, or a line past kBridgeMaxLine.
+// `stop` / `suspended` are polled so a blocked read cannot outlive race mode or shutdown.
+auto read_line(Sock fd, std::string& pending, bool& too_long, const std::atomic<bool>& stop, const std::atomic<bool>& suspended)
+    -> std::optional<std::string> {
     too_long = false;
     for (;;) {
+        if (stop.load(std::memory_order_relaxed) || suspended.load(std::memory_order_relaxed)) return std::nullopt;
         const size_t cut = pending.find('\n');
         if (cut != std::string::npos) {
             std::string line = pending.substr(0, cut);
@@ -541,9 +600,16 @@ auto read_line(Sock fd, std::string& pending, bool& too_long) -> std::optional<s
             too_long = true;
             return std::nullopt;
         }
+        const int ready = wait_socket(fd, false, 100);
+        if (ready == 0) continue;
+        if (ready < 0) return std::nullopt;
         char buf[1024];
         const int n = sock_recv(fd, buf, sizeof(buf));
-        if (n <= 0) return std::nullopt;
+        if (n == 0) return std::nullopt;
+        if (n < 0) {
+            if (io_blocked()) continue;
+            return std::nullopt;
+        }
         pending.append(buf, buf + n);
     }
 }
@@ -577,8 +643,9 @@ struct Bridge::Server {
 #endif
 
     auto poke() -> void {
+        // The connected client, only. Closing or shutting down the listen socket
+        // from this thread races accept(); the listener polls and closes it itself.
         std::lock_guard lock(sock_mu);
-        shutdown_sock(listen_fd);
         shutdown_sock(client_fd);
     }
 
@@ -593,6 +660,7 @@ struct Bridge::Server {
     auto open_listen() -> bool {
         Sock fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (!sock_ok(fd)) return false;
+        set_nonblocking(fd);
         set_opt(fd, SOL_SOCKET, SO_REUSEADDR, 1);
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -625,25 +693,35 @@ struct Bridge::Server {
     }
 
     auto take_client() -> Sock {
-        Sock listening_fd = kBadSock;
-        {
+        while (!stop.load(std::memory_order_relaxed) && !suspended.load(std::memory_order_relaxed)) {
+            Sock listening_fd = kBadSock;
+            {
+                std::lock_guard lock(sock_mu);
+                listening_fd = listen_fd;
+            }
+            if (!sock_ok(listening_fd)) return kBadSock;
+            const int ready = wait_socket(listening_fd, false, 100);
+            if (ready == 0) continue;
+            if (ready < 0) return kBadSock;
+            sockaddr_in peer{};
+            socklen_t len = sizeof(peer);
+            const Sock fd = ::accept(listening_fd, reinterpret_cast<sockaddr*>(&peer), &len);
+            if (!sock_ok(fd)) {
+                if (io_blocked()) continue;
+                return kBadSock;
+            }
+            // The listen socket is loopback-only; drop anything that does not look like it.
+            if (peer.sin_family != AF_INET || peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+                close_sock(fd);
+                continue;
+            }
+            set_nonblocking(fd);
+            set_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1);
             std::lock_guard lock(sock_mu);
-            listening_fd = listen_fd;
+            client_fd = fd;
+            return fd;
         }
-        if (!sock_ok(listening_fd)) return kBadSock;
-        sockaddr_in peer{};
-        socklen_t len = sizeof(peer);
-        const Sock fd = ::accept(listening_fd, reinterpret_cast<sockaddr*>(&peer), &len);
-        if (!sock_ok(fd)) return kBadSock;
-        // The listen socket is loopback-only; drop anything that does not look like it.
-        if (peer.sin_family != AF_INET || peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
-            close_sock(fd);
-            return kBadSock;
-        }
-        set_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1);
-        std::lock_guard lock(sock_mu);
-        client_fd = fd;
-        return fd;
+        return kBadSock;
     }
 
     auto clear_client(Sock fd) -> void {
@@ -677,7 +755,7 @@ struct Bridge::Server {
         std::string pending;
         while (!stop.load(std::memory_order_relaxed) && !suspended.load(std::memory_order_relaxed)) {
             bool too_long = false;
-            const std::optional<std::string> line = read_line(fd, pending, too_long);
+            const std::optional<std::string> line = read_line(fd, pending, too_long, stop, suspended);
             if (too_long) {
                 write_line(fd, "ERR line too long");
                 break;
@@ -782,8 +860,8 @@ auto Bridge::stop() -> void {
 auto Bridge::suspend_for_race() -> void {
     if (!server_) return;
     // The flag is first, so a command already inside call() bails between frames,
-    // and the next command is refused. Shutdown unblocks accept/recv; the server
-    // thread closes the listen socket (closing it here would race the fd number).
+    // and the next command is refused. The listener polls its sockets, so it
+    // sees this and closes the port itself (closing the fd here would race accept).
     server_->suspended.store(true, std::memory_order_release);
     server_->listening.store(false, std::memory_order_release);
     server_->poke();
