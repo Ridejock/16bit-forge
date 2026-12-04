@@ -28,6 +28,11 @@ struct RaceConfig {
     bool write_verification = true;  // a verified finish writes <splits>.attempt-<n>.verified.json
 };
 
+// [bridge]: localhost automation bridge (frontend/bridge.hpp). 0 = off.
+struct BridgeConfig {
+    int port = 0;  // 127.0.0.1 only, 1..65535
+};
+
 // [movie]: input movies (speedrun/movie.hpp).
 struct MovieConfig {
     bool read_only = true;                               // a state load during playback keeps playing
@@ -72,6 +77,7 @@ struct Settings {
     PointerConfig pointer;                          // [ports]: mouse speed, scope crosshair
     TimerConfig timer;                              // [timer]
     RaceConfig race;                                // [race]
+    BridgeConfig bridge;                            // [bridge]
     MovieConfig movie;                              // [movie]
     WindowConfig window;                            // [window]
     bool show_timer = false;                        // the Timer tab is open

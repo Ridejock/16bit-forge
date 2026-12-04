@@ -216,6 +216,8 @@ auto Settings::load(const std::string& path) -> void {
         } else if (section == "race") {
             if (key == "enabled") race.enabled = parse_bool(value);
             if (key == "verification_file") race.write_verification = parse_bool(value);
+        } else if (section == "bridge") {
+            if (key == "port") parse_int(value, 0, 65535, bridge.port);
         } else if (section == "movie") {
             if (key == "read_only") movie.read_only = parse_bool(value);
             if (key == "author") movie.author = value;
@@ -287,6 +289,9 @@ auto Settings::save(const std::string& path) const -> bool {
     out << "[race]\n"
         << "enabled=" << (race.enabled ? 1 : 0) << "\n"
         << "verification_file=" << (race.write_verification ? 1 : 0) << "\n\n";
+
+    out << "[bridge]\n"
+        << "port=" << bridge.port << "\n\n";
 
     out << "[movie]\n"
         << "read_only=" << (movie.read_only ? 1 : 0) << "\n"

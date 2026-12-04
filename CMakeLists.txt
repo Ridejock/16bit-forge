@@ -117,6 +117,7 @@ add_executable(${PROJECT_NAME}
     src/main.cpp
     src/frontend/app.cpp
     src/frontend/app_movie.cpp
+    src/frontend/bridge.cpp
     src/frontend/audio.cpp
     src/frontend/emu_thread.cpp
     src/frontend/emulator.cpp
@@ -288,11 +289,24 @@ add_executable(thread_tests tests/thread_tests.cpp src/frontend/emu_thread.cpp s
 target_include_directories(thread_tests PRIVATE src)
 target_link_libraries(thread_tests PRIVATE bitforge_core SDL3::SDL3-static Threads::Threads)
 
+# Automation bridge (src/frontend/bridge.*): the line protocol, WRAM SHA-1 replay check, in-memory
+# snapshots and movie record/play on the built-in test ROM, and the localhost listener (race mode
+# drops the client and stops listening). Headless.
+add_executable(bridge_tests tests/bridge_tests.cpp src/frontend/bridge.cpp src/frontend/emulator.cpp
+    src/frontend/emu_thread.cpp src/frontend/rewind.cpp src/frontend/audio.cpp src/frontend/wav_writer.cpp
+    src/frontend/input.cpp)
+target_include_directories(bridge_tests PRIVATE src)
+target_link_libraries(bridge_tests PRIVATE bitforge_core SDL3::SDL3-static Threads::Threads)
+if(WIN32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
+    target_link_libraries(bridge_tests PRIVATE ws2_32)
+endif()
+
 # Headless audio render to WAV (no SDL): audio_dump <rom.sfc|song.spc> <out.wav> [seconds]
 add_executable(audio_dump tools/audio_dump.cpp)
 target_link_libraries(audio_dump PRIVATE bitforge_core)
 
-foreach(target ${PROJECT_NAME} bitforge_core cpu_tests ppu_tests apu_tests state_tests chip_tests input_tests filter_tests audio_sync_tests memory_tests timer_tests race_tests movie_tests timing_tests pacer_tests window_tests thread_tests audio_dump)
+foreach(target ${PROJECT_NAME} bitforge_core cpu_tests ppu_tests apu_tests state_tests chip_tests input_tests filter_tests audio_sync_tests memory_tests timer_tests race_tests movie_tests timing_tests pacer_tests window_tests thread_tests bridge_tests audio_dump)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4)
         target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)  # fopen/getenv are fine here
@@ -303,7 +317,7 @@ endforeach()
 
 # ---- tests: ctest runs every suite headless (no window, no audio device, no ROM files) ----
 enable_testing()
-foreach(suite cpu_tests ppu_tests apu_tests state_tests chip_tests audio_sync_tests input_tests filter_tests memory_tests timer_tests race_tests movie_tests timing_tests pacer_tests window_tests thread_tests)
+foreach(suite cpu_tests ppu_tests apu_tests state_tests chip_tests audio_sync_tests input_tests filter_tests memory_tests timer_tests race_tests movie_tests timing_tests pacer_tests window_tests thread_tests bridge_tests)
     add_test(NAME ${suite} COMMAND ${suite})
     set_tests_properties(${suite} PROPERTIES TIMEOUT 900 ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
 endforeach()
@@ -314,6 +328,7 @@ endforeach()
 install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION .)
 install(DIRECTORY $<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/ DESTINATION shaders)
 install(FILES config/${PROJECT_NAME}.ini README.md LICENSE THIRD_PARTY_NOTICES.md DESTINATION .)
+install(FILES docs/automation-bridge.md DESTINATION docs)
 install(FILES dist/roms/README.txt DESTINATION roms)
 install(FILES dist/firmware/README.txt DESTINATION firmware)
 

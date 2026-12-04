@@ -14,6 +14,7 @@
 // Usage: 16bitForge [rom_file] [--exit-after-frames N] [--renderer gpu|sdl] [--filter NAME]
 //                   [--screenshot FILE.bmp]   (saved when --exit-after-frames is reached)
 //                   [--record-audio FILE.wav] (records FILE_core.wav and FILE_device.wav)
+//                   [--bridge-port N]         (127.0.0.1 only; 0 leaves the automation bridge off)
 //        16bitForge --timing-report FILE.txt [rom_file] [--timing-frames N]
 //                   writes the timing report (frontend/timing_report.hpp) without opening a window
 int main(int argc, char* argv[]) {
@@ -36,6 +37,15 @@ int main(int argc, char* argv[]) {
             options.screenshot = argv[++i];
         } else if (arg == "--record-audio" && i + 1 < argc) {
             options.record_audio = argv[++i];
+        } else if (arg == "--bridge-port" && i + 1 < argc) {
+            const char* text = argv[++i];
+            char* end = nullptr;
+            const long port = std::strtol(text, &end, 10);
+            if (end == text || *end != '\0' || port < 0 || port > 65535) {
+                std::fputs("bridge port must be 0 to 65535\n", stderr);
+                return 1;
+            }
+            options.bridge_port = static_cast<int>(port);
         } else {
             options.rom = argv[i];
         }

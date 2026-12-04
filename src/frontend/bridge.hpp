@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+// Opt-in automation bridge: a line protocol on 127.0.0.1 so another program can
+// pause, step, read memory, snapshot, and record or play a movie. Off unless a
+// port is set. Race mode drops a connected client and stops listening.
+//
+// The protocol is docs/automation-bridge.md. bridge_execute() is the whole
+// command set with no socket, which is what the tests call. Bridge is the
+// listener; it runs every command with EmuThread::call, on the emulation thread.
+// No socket types and no third-party types live in this header.
+
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace bitforge::frontend {
+
+class Emulator;
+class EmuThread;
+
+inline constexpr int kBridgeProtocol = 1;
+// One hour of frames at 60 per second. A single step stays inside this.
+inline constexpr int kBridgeMaxStepFrames = 60 * 3600;
+inline constexpr int kBridgeMaxRamBytes = 4096;
+inline constexpr std::size_t kBridgeMaxSnapshots = 64;
+inline constexpr int kBridgeMaxLine = 8192;
+inline constexpr int kBridgeMaxId = 32;
+
+// In-memory snapshots for this process. A slot is just an id such as "0" or
+// "3": nothing here is written to the save-state files.
+struct BridgeMarks {
+    std::map<std::string, std::vector<uint8_t>> saved;
+};
+
+struct BridgeReply {
+    std::string line;  // no trailing newline
+    bool close = false;
+};
+
+// What a recording started from the bridge writes into the movie.
+// `cancel` is set for the whole of a long step or playback (race mode); tests leave it null.
+struct BridgeEnv {
+    std::string version;  // "16bit Forge <version>"
+    std::string author;
+    const std::atomic<bool>* cancel = nullptr;
+};
+
+// "" when `line` is a command this bridge understands. Otherwise the reason,
+// without an "ERR " prefix (a trailing CR is ignored, as on the socket).
+auto bridge_command_error(std::string_view line) -> std::string;
+
+// Runs one command. The caller is the only code touching `emu` (the emulation
+// thread, or a test that owns the emulator). An empty game, a bad line, and
+// race mode all come back as "ERR ...".
+auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, const BridgeEnv& env) -> BridgeReply;
+
+// Listens on 127.0.0.1 only. A port of 0 leaves it off.
+class Bridge {
+public:
+    Bridge();
+    Bridge(const Bridge&) = delete;
+    auto operator=(const Bridge&) -> Bridge& = delete;
+    ~Bridge();
+
+    // False when `port` is outside 0..65535 or the socket will not bind.
+    // `suspended`: don't listen yet (race mode is already on). `emu` must outlive
+    // this bridge; every command is EmuThread::call.
+    auto start(EmuThread& emu, int port, BridgeEnv env, bool suspended) -> bool;
+    auto stop() -> void;
+
+    // Drop the client and stop listening until resume_after_race(). Safe from
+    // the UI thread, including while a command is running.
+    auto suspend_for_race() -> void;
+    auto resume_after_race() -> void;
+
+    auto listening() const -> bool;
+    auto port() const -> int;
+    auto client_connected() const -> bool;
+    auto suspended() const -> bool;
+
+private:
+    struct Server;
+    std::unique_ptr<Server> server_;
+};
+
+}  // namespace bitforge::frontend

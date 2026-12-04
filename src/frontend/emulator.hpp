@@ -159,6 +159,21 @@ public:
     // A rewind or timeline jump while recording cut the movie: counts once per jump.
     auto add_rerecord() -> void;
 
+    // SHA-1 of all of WRAM (Emulator::memory(Region::Wram)), lowercase hex. Empty when no
+    // game is loaded. Same version, ROM and movie reach the same digest; it is a replay
+    // check, not a statement about the machine.
+    auto wram_sha1_hex() -> std::string;
+    // Checked once playback has run the movie's last frame. Empty clears it. False when
+    // `expected` is not 40 hex digits.
+    struct WramHashResult {
+        bool checked = false;
+        bool match = false;
+        std::string actual;    // lowercase hex, once checked
+        std::string expected;  // lowercase hex
+    };
+    auto set_playback_wram_hash(std::string_view expected) -> bool;
+    auto playback_wram_hash() const -> WramHashResult { return playback_wram_; }
+
     // ---- Save states: states/<rom>.<slot>.sst ---------------------------------------------
     struct SlotInfo {
         int64_t timestamp = 0;  // seconds since 1970
@@ -255,6 +270,8 @@ private:
     auto apply_freezes() -> void;
     auto region_memory() -> debug::RegionMemory;
     auto sample_watches() -> void;
+    auto clear_playback_wram_hash() -> void;
+    auto note_playback_wram_hash() -> void;  // once, when the movie's last frame has run
 
     std::unique_ptr<System> system_;
     std::vector<CheatEntry> cheats_;
@@ -291,6 +308,7 @@ private:
     uint64_t frames_ = 0;
     uint64_t lag_frames_ = 0;
     bool seen_output_ = false;
+    WramHashResult playback_wram_;
 };
 
 } // namespace bitforge::frontend
