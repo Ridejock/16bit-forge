@@ -23,8 +23,6 @@
 #include "frontend/bridge.hpp"
 
 #include "frontend/emu_thread.hpp"
-
-#include <chrono>
 #include "frontend/emulator.hpp"
 #include "speedrun/movie.hpp"
 #include "utils/logging.hpp"
@@ -426,12 +424,32 @@ auto steady_ns() -> uint64_t {
                                       .count());
 }
 
-// Pixel work is most of a frame. Draw the last frame of a batch, and at most
-// a few times a second, so a one-frame client is not paced by the renderer.
-// "" on success. `marks.last_picture_ns` moves when a frame was plotted.
-auto run_bridge_frames(Emulator& emu, BridgeMarks& marks, uint64_t frames, const BridgeEnv& env, bool movie) -> std::string {
-    const uint64_t now = steady_ns();
-    const bool due = emu.showing_test_pattern() || marks.last_picture_ns == 0 || now - marks.last_picture_ns >= kPictureGapNs;
+struct FrameRun {
+    std::string error;
+    bool picture = false;  // at least one frame was plotted
+};
+
+// How this run lines up with a movie, before the frame is consumed. `end`: this frame
+// is the movie's last. `before`: one frame of the movie remains after this one.
+struct MovieEdge {
+    bool end = false;
+    bool before = false;
+};
+
+auto movie_edge(const Emulator& emu) -> MovieEdge {
+    if (emu.movie_mode() != MovieMode::Playing) return {};
+    const MovieStatus st = emu.movie_status();
+    if (st.frames == 0 || st.frame >= st.frames) return {};
+    MovieEdge edge;
+    edge.end = st.frame + 1 >= st.frames;
+    edge.before = !edge.end && st.frame + 2 >= st.frames;
+    return edge;
+}
+
+// Pixel work is most of a frame. Plot about 20 times a second, and always plot the
+// frame the run stops on and the one before it. A picture woven from two fields keeps
+// the previous frame's rows, so that field has to be real.
+auto run_bridge_frames(Emulator& emu, BridgeMarks& marks, uint64_t frames, const BridgeEnv& env, bool movie) -> FrameRun {
     bool drew = false;
     std::string error;
     for (uint64_t i = 0; i < frames && error.empty(); i++) {
@@ -440,14 +458,25 @@ auto run_bridge_frames(Emulator& emu, BridgeMarks& marks, uint64_t frames, const
             break;
         }
         if (movie && emu.movie_at_end()) break;
-        const bool show = due && i + 1 == frames;
+        const MovieEdge edge = movie ? movie_edge(emu) : MovieEdge{};
+        const bool end = i + 1 == frames || edge.end;
+        const bool before_end = !end && (i + 2 == frames || edge.before);
+        const uint64_t now = steady_ns();
+        const bool due = marks.last_picture_ns == 0 || now - marks.last_picture_ns >= kPictureGapNs;
+        // Keep drawing until a real picture replaces the test pattern, then only on the
+        // heartbeat and on the frames the step leaves behind.
+        const bool preview = due || emu.showing_test_pattern();
+        const bool show = end || before_end || preview;
         emu.set_draw_pixels(show);
         emu.run_frame();
-        drew = show;
+        if (show) {
+            drew = true;
+            marks.last_picture_ns = steady_ns();
+            if (preview && env.show_picture) env.show_picture(env.show_picture_arg);
+        }
     }
     emu.set_draw_pixels(true);
-    if (drew) marks.last_picture_ns = steady_ns();
-    return error;
+    return {std::move(error), drew};
 }
 
 auto frame_fields(const Emulator& emu) -> std::string {
@@ -519,12 +548,10 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
             emu.set_port_device(1, bitforge::Device::Gamepad);
             emu.set_pad(1, 0, cmd.pad1);
         }
-        const uint64_t pictured = marks.last_picture_ns;
-        if (const std::string why = run_bridge_frames(emu, marks, static_cast<uint64_t>(cmd.frames), env, playing); !why.empty()) {
-            return err_line(why);
-        }
+        const FrameRun run = run_bridge_frames(emu, marks, static_cast<uint64_t>(cmd.frames), env, playing);
+        if (!run.error.empty()) return err_line(run.error);
         BridgeReply reply = ok_line(frame_fields(emu));
-        reply.picture = marks.last_picture_ns != pictured;
+        reply.picture = run.picture;
         return reply;
     }
     case Cmd::Save: {
@@ -571,15 +598,15 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         if (const std::string why = emu.play_movie(std::move(movie), cmd.path); !why.empty()) return err_line(why);
         if (cmd.hash.empty()) return ok_line("playing frames=" + std::to_string(total));
         if (!emu.set_playback_wram_hash(cmd.hash)) return err_line("hash must be 40 hex digits");
-        const uint64_t pictured = marks.last_picture_ns;
-        if (const std::string why = run_bridge_frames(emu, marks, total, env, true); !why.empty()) return err_line(why);
+        const FrameRun run = run_bridge_frames(emu, marks, total, env, true);
+        if (!run.error.empty()) return err_line(run.error);
         const Emulator::WramHashResult result = emu.playback_wram_hash();
         const std::string fields = frame_fields(emu);
         if (!result.checked) return err_line("playback did not reach the end");
         BridgeReply reply = result.match
                                 ? ok_line("match " + fields + " wram_hash=" + result.actual)
                                 : err_line("mismatch " + fields + " wram_hash=" + result.actual + " expected=" + result.expected);
-        reply.picture = marks.last_picture_ns != pictured;
+        reply.picture = run.picture;
         return reply;
     }
     case Cmd::Reset: {
@@ -896,6 +923,8 @@ auto Bridge::start(EmuThread& emu, int port, BridgeEnv env, bool race_suspended)
     server_->emu = &emu;
     server_->env = std::move(env);
     server_->env.cancel = &server_->suspended;  // stable: server_ is not moved after this
+    server_->env.show_picture = [](void* arg) { static_cast<EmuThread*>(arg)->publish_picture(); };
+    server_->env.show_picture_arg = &emu;
     server_->configured_port = port;
     server_->suspended.store(race_suspended, std::memory_order_release);
     if (!race_suspended) server_->pause_machine();

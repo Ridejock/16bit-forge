@@ -79,7 +79,8 @@ public:
     auto set_race(bool on) -> void;
     auto race() const -> bool { return race_; }
     auto run_frame() -> void;
-    // Bridge steps turn this off for frames the window will not show.
+    // Bridge steps turn this off for frames whose pixels the window will not show.
+    // The frame still runs; only the pixel write is skipped.
     auto set_draw_pixels(bool on) -> void;
 
     auto loaded() const -> bool { return system_ != nullptr; }

@@ -305,6 +305,84 @@ auto test_commands_and_hash() -> void {
     CHECK(h.run("nope").line == "ERR unknown command");
 }
 
+// ---- skipped pictures ------------------------------------------------------------------------
+
+auto steady_now() -> uint64_t {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
+
+auto hold(Emulator& emu, uint16_t buttons) -> void {
+    emu.set_port_device(0, Device::Gamepad);
+    emu.set_pad(0, 0, buttons);
+    emu.set_port_device(1, Device::Gamepad);
+    emu.set_pad(1, 0, 0);
+}
+
+// Same presses the bridge steps below use. `draw_last_only`: pixels off except each batch's last frame.
+auto play_batches(Emulator& emu, bool draw_last_only) -> void {
+    const struct {
+        int frames;
+        uint16_t buttons;
+    } batches[] = {
+        {30, kPadButtons[0].mask},
+        {40, kLeft},
+        {25, static_cast<uint16_t>(kPadButtons[0].mask | kRight)},
+    };
+    for (const auto& batch : batches) {
+        hold(emu, batch.buttons);
+        for (int i = 0; i < batch.frames; i++) {
+            if (draw_last_only) emu.set_draw_pixels(i + 1 == batch.frames);
+            emu.run_frame();
+        }
+        emu.set_draw_pixels(true);
+    }
+}
+
+auto same_state(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> bool {
+    if (a == b) return true;
+    std::printf("\n    snapshots differ: %zu vs %zu bytes", a.size(), b.size());
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) {
+            std::printf(" at %zu (0x%02x vs 0x%02x)", i, a[i], b[i]);
+            break;
+        }
+    }
+    return false;
+}
+
+// Drawing every frame and skipping pictures must leave the same work RAM and the same
+// machine, including the picture of the frame the run stops on.
+auto test_draw_skip_matches() -> void {
+    Harness full;
+    play_batches(full.emu, false);
+    const std::string hash = full.emu.wram_sha1_hex();
+    const std::vector<uint8_t> state = full.emu.save_snapshot();
+    CHECK(hash.size() == 40);
+    CHECK(!state.empty());
+
+    Harness pixels;
+    play_batches(pixels.emu, true);
+    CHECK(pixels.emu.wram_sha1_hex() == hash);
+    CHECK(same_state(pixels.emu.save_snapshot(), state));
+
+    // A picture was just published, so the 20-times-a-second refresh is not due. The
+    // frame each step stops on is still drawn, and the machine matches a full draw.
+    Harness bridge;
+    const char* lines[] = {"step 30 p1=B", "step 40 p1=Left", "step 25 p1=B+Right"};
+    const char* frames[] = {"frame=30 ", "frame=70 ", "frame=95 "};
+    for (int i = 0; i < 3; i++) {
+        bridge.marks.last_picture_ns = steady_now();
+        CHECK(bridge.run(lines[i]).line.find(frames[i]) != std::string::npos);
+    }
+    CHECK(digest_of(bridge.run("wram_hash").line) == hash);
+    CHECK(bridge.emu.wram_sha1_hex() == hash);
+    CHECK(same_state(bridge.emu.save_snapshot(), state));
+    CHECK(bridge.run("step 1").picture);  // the frame a step stops on is drawn
+}
+
 // ---- listener --------------------------------------------------------------------------------
 
 #ifdef _WIN32
@@ -613,6 +691,7 @@ int main() {
     } tests[] = {
         {"Protocol: commands and rejected lines", test_parse},
         {"WRAM hash, snapshots, movies, race mode", test_commands_and_hash},
+        {"Skipped pictures match a full draw", test_draw_skip_matches},
         {"Listener: loopback, pause, race disconnect", test_listener},
     };
     int failed = 0;

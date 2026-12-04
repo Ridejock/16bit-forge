@@ -50,6 +50,10 @@ struct BridgeEnv {
     std::string version;  // "16bit Forge <version>"
     std::string author;
     const std::atomic<bool>* cancel = nullptr;
+    // Emulation thread, after a step draws a frame the window should show before
+    // the command returns. Tests leave this null. `show_picture_arg` is the thread.
+    void (*show_picture)(void* arg) = nullptr;
+    void* show_picture_arg = nullptr;
 };
 
 // "" when `line` is a command this bridge understands. Otherwise the reason,

@@ -555,6 +555,10 @@ auto EmuThread::step_timer() -> void {
     }
 }
 
+auto EmuThread::publish_picture() -> void {
+    if (on_thread()) publish_frame();
+}
+
 auto EmuThread::publish_frame() -> void {
     FrameImage& image = frames_.write_buffer();
     const uint32_t* pixels = core_.emu.framebuffer();

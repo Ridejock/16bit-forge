@@ -7,9 +7,11 @@ except `127.0.0.1`.
 The bridge pauses the game before it starts listening, then sends one reply for every
 line, including a blank one. While a client is connected the game stays paused between
 commands, and the window's Run / Pause control (Space) does not start frames. Frames
-move when the client says `step`, or when a movie is played through to the end. The
-game window shows a recent frame a few times a second. It does not draw every stepped
-frame, so a client is not held to the speed of the picture.
+move when the client says `step`, or when a movie is played through to the end. A step
+does not draw every frame it runs, so a client is not held to the speed of the picture.
+While a step runs, the picture is refreshed about 20 times a second, and the frame the
+step stops on is always drawn. When the step finishes, the window shows that frame.
+Skipping a picture does not change anything the game can read.
 
 Race mode closes the bridge. Turning race mode on drops a connected client and stops
 listening. Turning it off lets a bridge you configured listen again. A command that was
