@@ -352,7 +352,14 @@ auto EmuThread::run() -> void {
             pacer.sync(SDL_GetTicksNS());  // the sound card's clock paced this frame
             continue;
         }
-        if (sleep_ns > 0) SDL_DelayPrecise(sleep_ns);
+        // A connected bridge is paused, and the next command is the only work.
+        // Sleeping out the console frame here holds every ram and step for one frame.
+        if (bridge_client_.load(std::memory_order_acquire)) {
+            pacer.sync(SDL_GetTicksNS());
+            commands_.wait_posted(std::chrono::milliseconds(8));
+        } else if (sleep_ns > 0) {
+            SDL_DelayPrecise(sleep_ns);
+        }
     }
     commands_.close_and_drain(core_);  // a call() posted just before stop() still gets its answer
     core_.save_splits();
@@ -546,6 +553,10 @@ auto EmuThread::step_timer() -> void {
         utils::Logger::info(utils::LogChannel::Rom, "Timer: automatic %s (segment %d, frame %llu)",
                             speedrun::action_label(e.action).data(), e.segment + 1, static_cast<unsigned long long>(e.frame));
     }
+}
+
+auto EmuThread::publish_picture() -> void {
+    if (on_thread()) publish_frame();
 }
 
 auto EmuThread::publish_frame() -> void {

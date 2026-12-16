@@ -56,6 +56,14 @@ public:
     auto get_framebuffer() const -> const uint32_t*;
     auto frame_width() const -> int { return frame_w_; }
     auto frame_height() const -> int { return frame_h_; }
+    // SETINI bit 0 as the game has it now. A frame about to run weaves its picture with the
+    // previous frame when this is set; the bit is latched at the first visible line.
+    auto interlace() const -> bool { return (setini & 0x01) != 0; }
+    // Off skips writing pixels. Beam timing, HDMA, sprite range and time flags,
+    // and the hi-res width of the frame still run, so a skipped picture does not
+    // change anything a game can read and the next frame starts at the same size.
+    auto set_draw_pixels(bool on) -> void { draw_pixels_ = on; }
+    auto draw_pixels() const -> bool { return draw_pixels_; }
 
     void dump_vram();
 
@@ -95,9 +103,10 @@ private:
     int frame_w_ = WIDTH;
     int frame_h_ = HEIGHT;
     bool field_ = false;            // toggles every frame
+    bool draw_pixels_ = true;
     bool frame_interlace_ = false;  // SETINI bits 0 and 2 as latched at the first visible line
     bool frame_overscan_ = false;
-    bool frame_had_hires_ = false;  // a hi-res line was drawn this frame
+    bool frame_had_hires_ = false;  // this frame's hi-res width was recorded, whether or not its pixels were drawn
     bool last_frame_hires_ = false;
     int line_clock = 0;
     int current_scanline = 0;
@@ -214,6 +223,7 @@ private:
     auto set_frame_layout(int width, int height) -> void;
     auto output_row(int v) const -> uint32_t*;  // null if line v is outside the picture
     auto flush_line(int x_end) -> void;
+    auto note_hires_width() -> void;  // frame_had_hires_ and a widen, with or without pixels
     auto render_segment(int v, int x0, int x1) -> void;
     auto update_mosaic(int x0, int x1) -> void;
     auto mosaic_on(int bg) const -> bool { return (mosaic & (1 << bg)) != 0; }

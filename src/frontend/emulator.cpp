@@ -186,6 +186,12 @@ auto Emulator::set_race(bool on) -> void {
     }
 }
 
+auto Emulator::set_draw_pixels(bool on) -> void {
+    if (system_) system_->set_draw_pixels(on);
+}
+
+auto Emulator::interlace() const -> bool { return system_ && system_->interlace(); }
+
 auto Emulator::run_frame() -> void {
     if (!system_) return;
     const speedrun::FrameInput in = next_input();  // a movie's power cycle reboots the game here
@@ -201,7 +207,9 @@ auto Emulator::run_frame() -> void {
     // The core picks its picture size per frame (hi-res, interlace, overscan); the test
     // pattern keeps the size it was made at.
     const auto [w, h] = system_->get_framebuffer_size();
-    if (!seen_output_) {
+    // A frame that was not plotted has nothing new to scan, and must not be
+    // replaced by the test pattern.
+    if (system_->draw_pixels() && !seen_output_) {
         const uint32_t* fb = system_->get_framebuffer();
         const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h);
         seen_output_ = std::any_of(fb, fb + count, [](uint32_t px) { return px != kBlack; });

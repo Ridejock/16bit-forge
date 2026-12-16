@@ -27,7 +27,8 @@ inline auto test_roms_dir() -> std::string {
 }
 
 // `variant` changes the title and the colour formula, giving distinct ROMs.
-inline auto make_test_rom(uint8_t variant = 0) -> std::vector<uint8_t> {
+// `interlace` sets SETINI bit 0 before the first frame, so the picture is two fields.
+inline auto make_test_rom(uint8_t variant = 0, bool interlace = false) -> std::vector<uint8_t> {
     std::vector<uint8_t> rom(0x8000, 0xFF);
     const std::vector<uint8_t> reset = {
         0x78,                    // sei
@@ -40,9 +41,14 @@ inline auto make_test_rom(uint8_t variant = 0) -> std::vector<uint8_t> {
         0x9C, 0x22, 0x21,        // stz $2122
         0xA9, 0x0F, 0x8D, 0x00, 0x21,  // lda #$0F / sta $2100: screen on, full brightness
         0xA9, 0x81, 0x8D, 0x00, 0x42,  // lda #$81 / sta $4200: NMI + auto joypad read
-        0xCB,                    // wai
-        0x80, 0xFD,              // bra wai
     };
+    std::vector<uint8_t> reset_code = reset;
+    if (interlace) {
+        const uint8_t setini[] = {0xA9, 0x01, 0x8D, 0x33, 0x21};  // lda #$01 / sta $2133
+        reset_code.insert(reset_code.end(), setini, setini + sizeof(setini));
+    }
+    const uint8_t wait[] = {0xCB, 0x80, 0xFD};  // wai / bra wai
+    reset_code.insert(reset_code.end(), wait, wait + sizeof(wait));
     const std::vector<uint8_t> nmi = {
         0x48,                    // pha
         0xAD, 0x10, 0x42,        // lda $4210: acknowledge NMI
@@ -59,7 +65,7 @@ inline auto make_test_rom(uint8_t variant = 0) -> std::vector<uint8_t> {
         0x40,                    // rti
     };
     constexpr size_t kReset = 0x0000, kNmi = 0x0100;
-    std::copy(reset.begin(), reset.end(), rom.begin() + kReset);
+    std::copy(reset_code.begin(), reset_code.end(), rom.begin() + kReset);
     std::copy(nmi.begin(), nmi.end(), rom.begin() + kNmi);
 
     // Header at $7FC0 (LoROM).
@@ -92,9 +98,10 @@ inline auto make_test_rom(uint8_t variant = 0) -> std::vector<uint8_t> {
 }
 
 // Writes make_test_rom(variant) to the temp folder and returns its path.
-inline auto write_test_rom(uint8_t variant = 0) -> std::string {
-    const auto path = std::filesystem::temp_directory_path() / ("snes_test_rom_" + std::to_string(variant) + ".sfc");
-    const auto rom = make_test_rom(variant);
+inline auto write_test_rom(uint8_t variant = 0, bool interlace = false) -> std::string {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("snes_test_rom_" + std::to_string(variant) + (interlace ? "_i" : "") + ".sfc");
+    const auto rom = make_test_rom(variant, interlace);
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
     return path.string();

@@ -226,6 +226,8 @@ public:
     auto wait_frame(uint64_t timeout_ns) -> void;
     auto take_frame() -> bool { return frames_.acquire(); }
     auto frame() const -> const FrameImage& { return frames_.read_buffer(); }
+    // Emulation thread, from inside a command: copy the current picture out for the window.
+    auto publish_picture() -> void;
 
     auto status() const -> EmuStatus;
 
