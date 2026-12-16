@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <optional>
 #include <span>
@@ -113,6 +114,8 @@ auto test_parse() -> void {
         "ram WRAM 0x10 16",
         "ram sram 0 4096",
         "wram_hash",
+        "shot out.png",
+        "shot my shot.png",
         "save 0",
         "save door",
         "load attempt-2",
@@ -155,6 +158,8 @@ auto test_parse() -> void {
     CHECK(bridge_command_error("play hash zz file.bfm") == "hash must be 40 hex digits");
     CHECK(bridge_command_error("play hash 0123456789abcdef0123456789abcdef01234567") == "missing path");
     CHECK(bridge_command_error("record") == "missing path");
+    CHECK(bridge_command_error("shot") == "missing path");
+    CHECK(bridge_command_error("shot   ") == "missing path");
 }
 
 // ---- commands, hash, movies, race ------------------------------------------------------------
@@ -295,7 +300,7 @@ auto test_commands_and_hash() -> void {
 
     h.emu.set_race(true);
     CHECK(h.emu.frame_count() == 0);  // race mode powers on
-    const char* refused[] = {"hello", "pause", "frames", "step 1", "ram wram 0 1", "wram_hash", "save a",
+    const char* refused[] = {"hello", "pause", "frames", "step 1", "ram wram 0 1", "wram_hash", "shot x.png", "save a",
                              "load 1", "free 1", "record x.bfm", "stop", "play x.bfm", "reset", "power", "quit", "nope"};
     for (const char* line : refused) {
         const BridgeReply reply = h.run(line);
@@ -461,6 +466,101 @@ auto test_republish() -> void {
     const BridgeReply reset = h.run("reset");
     CHECK(reset.line.rfind("OK reset ", 0) == 0);
     CHECK(reset.picture);
+}
+
+auto read_all(const fs::path& path) -> std::vector<uint8_t> {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+auto be32_at(const std::vector<uint8_t>& bytes, size_t at) -> uint32_t {
+    return (static_cast<uint32_t>(bytes[at]) << 24) | (static_cast<uint32_t>(bytes[at + 1]) << 16) |
+           (static_cast<uint32_t>(bytes[at + 2]) << 8) | bytes[at + 3];
+}
+
+// `shot` writes the current picture and does not run a frame or change the machine.
+auto test_shot() -> void {
+    {
+        Emulator bare;
+        BridgeMarks marks;
+        BridgeEnv env{"16bit Forge test", ""};
+        CHECK(bridge_execute(bare, marks, "shot nowhere.png", env).line == "ERR no game");
+    }
+
+    Harness h;
+    const fs::path early = h.dir / "early.png";
+    const int boot_w = h.emu.width();
+    const int boot_h = h.emu.height();
+    CHECK(h.run("shot " + early.string()).line ==
+          "OK shot " + early.string() + " frame=0 width=" + std::to_string(boot_w) + " height=" + std::to_string(boot_h));
+    CHECK(h.emu.frame_count() == 0);  // shot did not run a frame
+    CHECK(fs::is_regular_file(early));
+
+    CHECK(h.run("step 12 p1=B").line.find("frame=12 ") != std::string::npos);
+    const uint64_t frame = h.emu.frame_count();
+    const std::string hash = h.emu.wram_sha1_hex();
+    const std::vector<uint8_t> state = h.emu.save_snapshot();
+    const int w = h.emu.width();
+    const int height = h.emu.height();
+    const uint32_t px = h.emu.framebuffer()[0];
+
+    const fs::path file = h.dir / "my shot.png";
+    const std::string reply = h.run("shot " + file.string()).line;
+    CHECK(reply == "OK shot " + file.string() + " frame=" + std::to_string(frame) + " width=" + std::to_string(w) +
+                       " height=" + std::to_string(height));
+    CHECK(h.emu.frame_count() == frame);
+    CHECK(h.emu.wram_sha1_hex() == hash);
+    CHECK(same_state(h.emu.save_snapshot(), state));
+
+    const std::vector<uint8_t> bytes = read_all(file);
+    CHECK(bytes.size() > static_cast<size_t>(w) * static_cast<size_t>(height) * 3u);
+    CHECK(bytes.size() >= 52);
+    CHECK(bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G');
+    CHECK(be32_at(bytes, 16) == static_cast<uint32_t>(w));
+    CHECK(be32_at(bytes, 20) == static_cast<uint32_t>(height));
+    // signature, IHDR chunk, IDAT length and type, zlib header, stored-block header, filter byte.
+    constexpr size_t kRgb = 8 + 25 + 8 + 2 + 5 + 1;
+    CHECK(bytes[kRgb] == static_cast<uint8_t>(px >> 16));
+    CHECK(bytes[kRgb + 1] == static_cast<uint8_t>(px >> 8));
+    CHECK(bytes[kRgb + 2] == static_cast<uint8_t>(px));
+
+    const fs::path keep = h.dir / "keep.png";
+    {
+        std::ofstream marker(keep, std::ios::binary | std::ios::trunc);
+        marker << "KEEPME";
+    }
+    const std::string keep_reply = h.run("shot " + keep.string()).line;
+    CHECK(keep_reply.rfind("OK shot " + keep.string() + " frame=", 0) == 0);
+    const std::vector<uint8_t> replaced = read_all(keep);
+    CHECK(replaced.size() > 8 && replaced[0] == 0x89 && replaced[1] == 'P');
+    fs::path keep_tmp = keep;
+    keep_tmp += ".tmp";
+    CHECK(!fs::exists(keep_tmp));
+
+    const fs::path blocked = h.dir / "blocked.png";
+    fs::create_directories(blocked);
+    CHECK(h.run("shot " + blocked.string()).line == "ERR could not write " + blocked.string());
+    CHECK(fs::is_directory(blocked));
+    fs::path blocked_tmp = blocked;
+    blocked_tmp += ".tmp";
+    CHECK(!fs::exists(blocked_tmp));
+    CHECK(h.emu.frame_count() == frame);
+    CHECK(h.emu.wram_sha1_hex() == hash);
+
+    const fs::path cafe = h.dir / fs::path(std::u8string(u8"caf\u00e9.png"));
+    const std::u8string cafe_u8 = cafe.u8string();
+    const std::string cafe_utf8(reinterpret_cast<const char*>(cafe_u8.data()), cafe_u8.size());
+    const std::string cafe_reply = h.run("shot " + cafe_utf8).line;
+    CHECK(cafe_reply == "OK shot " + cafe_utf8 + " frame=" + std::to_string(frame) + " width=" + std::to_string(w) +
+                            " height=" + std::to_string(height));
+    CHECK(fs::is_regular_file(cafe));
+    const std::vector<uint8_t> cafe_bytes = read_all(cafe);
+    CHECK(cafe_bytes.size() > 8 && cafe_bytes[0] == 0x89 && cafe_bytes[1] == 'P');
+    fs::path cafe_tmp = cafe;
+    cafe_tmp += ".tmp";
+    CHECK(!fs::exists(cafe_tmp));
+    CHECK(h.emu.frame_count() == frame);
+    CHECK(same_state(h.emu.save_snapshot(), state));
 }
 
 // ---- listener --------------------------------------------------------------------------------
@@ -774,6 +874,7 @@ int main() {
         {"Skipped pictures match a full draw", test_draw_skip_matches},
         {"Interlaced skip matches a full draw", test_interlace_weave_matches},
         {"State changes republish the picture", test_republish},
+        {"shot writes a PNG and leaves the machine", test_shot},
         {"Listener: loopback, pause, race disconnect", test_listener},
     };
     int failed = 0;
