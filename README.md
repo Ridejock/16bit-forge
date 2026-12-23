@@ -69,6 +69,19 @@ are emulated at the instruction level rather than with game-specific hacks.
     an SDL_Renderer fallback for older systems
   - integer scaling, 8:7 aspect, fullscreen game window
   - audio sync or video sync, volume and MSU-1 volume, WAV recording
+  - gameplay recording (Video > Record gameplay): every emulated frame as a PNG, plus
+    that frame's audio, in `recordings/<game>_<YYYYMMDD_HHMMSS>/` next to the program.
+    The folder holds `frame_000001.png` …, `audio.wav` and `info.txt` with a ready-made
+    ffmpeg command for an MP4. Pictures are the core image before filters, padded to a
+    constant size and scaled 2x with nearest-neighbour (Video > Recording scale can pick
+    1x: 2x files are large, about 1-3 GB per minute). Fast-forward still records every
+    frame at normal playback speed; pause records nothing; rewind is skipped. ffmpeg is
+    not required to record
+  - input display (View > Input display): the buttons the game received this frame,
+    one row per pad (including multitap pads 1-5) plus mouse and Super Scope when those
+    are plugged in. Off by default in the window; burned into recordings unless
+    Video > Burn input display into recordings is turned off. Place it in any corner
+    (default: opposite the timer overlay)
   - log panel with per-component trace channels
   - automation bridge (off unless you ask): `--bridge-port N` or `[bridge] port=` in the
     settings file listens on `127.0.0.1` only. Another program can pause, step frames with
@@ -109,9 +122,10 @@ emulator.
   THIRD_PARTY_NOTICES.md.
 - Saves go next to the program: `saves/` (battery RAM, `.srm`, and clock, `.rtc`),
   `states/` (save states, `.sst`), `cheats/` (`.cht`), `watches/` (`.wch`), `splits/` (`.lss`, with
-  `.autosplit`, `.race` and verification `.json` files beside them), `movies/` (`.bfm`; a
+  `.autosplit`, `.race` and verification `.json` files beside them),   `movies/` (`.bfm`; a
   state saved during a movie gets a small `.bfs` beside its `.sst` naming the movie and its
-  frame), `logs/`. Settings are in
+  frame), `recordings/` (gameplay captures: a folder per recording with PNG frames,
+  `audio.wav` and `info.txt`), `logs/`. Settings are in
   `16bitForge.ini`; a `snes_emulator.ini` from before the rename is read once if there is no
   `16bitForge.ini` yet.
 
@@ -191,8 +205,9 @@ With GCC 14 or newer, install Clang too: the shadercross tool is then built with
 
 ### Tests
 
-`ctest` runs fourteen suites (CPU, PPU, APU, save states, enhancement chips, audio sync, input,
-filter presets, memory watches, the run timer, race mode, input movies, frame pacing, threading). They need no ROM files: they use hand-written instruction tests and
+`ctest` runs eighteen suites (CPU, PPU, APU, save states, enhancement chips, audio sync, input,
+filter presets, memory watches, the run timer, race mode, input movies, frame pacing, threading,
+the automation bridge, gameplay recording and the input display). They need no ROM files: they use hand-written instruction tests and
 a small test ROM generated in code. To also run free test ROMs (for example PeterLemon's or
 gilyon's SNES test suites), point `BITFORGE_TEST_ROMS_DIR` (CMake option or environment variable)
 at a folder of `.sfc` / `.spc` files, or pass ROM paths on a suite's command line.

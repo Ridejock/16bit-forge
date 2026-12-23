@@ -218,6 +218,17 @@ auto Settings::load(const std::string& path) -> void {
             if (key == "verification_file") race.write_verification = parse_bool(value);
         } else if (section == "bridge") {
             if (key == "port") parse_int(value, 0, 65535, bridge.port);
+        } else if (section == "record") {
+            if (key == "folder" && !value.empty()) record.folder = value;
+            if (key == "scale") parse_int(value, 1, 2, record.scale);
+            if (key == "burn_input_display") record.burn_input_display = parse_bool(value);
+        } else if (section == "input_display") {
+            if (key == "show") input_display.show = parse_bool(value);
+            if (key == "corner") {
+                for (size_t i = 0; i < kCorners.size(); i++) {
+                    if (value == kCorners[i].id) input_display.corner = static_cast<Corner>(i);
+                }
+            }
         } else if (section == "movie") {
             if (key == "read_only") movie.read_only = parse_bool(value);
             if (key == "author") movie.author = value;
@@ -292,6 +303,15 @@ auto Settings::save(const std::string& path) const -> bool {
 
     out << "[bridge]\n"
         << "port=" << bridge.port << "\n\n";
+
+    out << "[record]\n"
+        << "folder=" << record.folder << "\n"
+        << "scale=" << record.scale << "\n"
+        << "burn_input_display=" << (record.burn_input_display ? 1 : 0) << "\n\n";
+
+    out << "[input_display]\n"
+        << "show=" << (input_display.show ? 1 : 0) << "\n"
+        << "corner=" << info(input_display.corner).id << "\n\n";
 
     out << "[movie]\n"
         << "read_only=" << (movie.read_only ? 1 : 0) << "\n"

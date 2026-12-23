@@ -483,7 +483,7 @@ auto run_bridge_frames(Emulator& emu, BridgeMarks& marks, uint64_t frames, const
         // Keep drawing until a real picture replaces the test pattern, then only on the
         // heartbeat and on the frames the step leaves behind.
         const bool preview = due || emu.showing_test_pattern() || finish_weave;
-        bool plot = end || before_end || preview;
+        bool plot = env.draw_every_frame || end || before_end || preview;
         // A woven heartbeat needs the previous field. Draw this one and publish the next
         // when that field was skipped. The stopping frame is published after the command.
         bool publish = false;
@@ -499,6 +499,7 @@ auto run_bridge_frames(Emulator& emu, BridgeMarks& marks, uint64_t frames, const
         }
         emu.set_draw_pixels(plot);
         emu.run_frame();
+        if (env.after_frame) env.after_frame(emu, env.after_frame_arg);
         prev_drawn = plot;
         if (plot) {
             drew = true;
@@ -852,7 +853,11 @@ struct Bridge::Server {
             core.state = RunState::Paused;
             core.advance_one = false;
             core.fast_forward_toggled = false;
-            BridgeReply reply = bridge_execute(core.emu, marks, line, env);
+            BridgeEnv run = env;
+            run.draw_every_frame = core.video.active();
+            run.after_frame = [](Emulator&, void* arg) { static_cast<EmuThread::Core*>(arg)->capture_video(); };
+            run.after_frame_arg = &core;
+            BridgeReply reply = bridge_execute(core.emu, marks, line, run);
             if (core.emu.race() || cancelled(env)) reply.close = true;
             // run_frame() inside the command does not go through the frame loop, which is
             // what publishes a picture. Only a command that plotted one asks for it.

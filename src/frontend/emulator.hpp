@@ -79,6 +79,8 @@ public:
     auto set_race(bool on) -> void;
     auto race() const -> bool { return race_; }
     auto run_frame() -> void;
+    // The input applied for the last run_frame(): live, bridge, or a movie being played.
+    auto last_input() const -> const speedrun::FrameInput& { return last_input_; }
     // Bridge steps turn this off for frames whose pixels the window will not show.
     // The frame still runs; only the pixel write is skipped.
     auto set_draw_pixels(bool on) -> void;
@@ -289,6 +291,7 @@ private:
     bool battery_off_ = false;                        // a movie: no battery file read or written
     std::array<uint8_t, 20> rom_sha1_{};
     speedrun::FrameInput input_;                      // the frontend's, applied at the next frame
+    speedrun::FrameInput last_input_;                 // what the last run_frame() applied
     uint8_t pending_events_ = 0;                      // a reset or power cycle to record
     speedrun::Movie movie_;
     MovieMode movie_mode_ = MovieMode::Off;

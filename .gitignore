@@ -35,6 +35,7 @@ compile_commands.json
 /cheats/
 /firmware/
 /logs/
+/recordings/
 *.sfc
 *.smc
 *.swc

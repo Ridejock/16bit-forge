@@ -2,9 +2,11 @@
 #pragma once
 #include "frontend/audio.hpp"
 #include "frontend/emulator.hpp"
+#include "frontend/game_window.hpp"
 #include "frontend/input.hpp"
 #include "frontend/rewind.hpp"
 #include "frontend/thread_sync.hpp"
+#include "frontend/video_recorder.hpp"
 #include "speedrun/run_timer.hpp"
 #include "speedrun/splits_file.hpp"
 
@@ -31,6 +33,7 @@ struct FrameImage {
     int height = 0;
     uint64_t frame = 0;
     bool test_pattern = false;
+    speedrun::FrameInput input;  // what the game received this frame
 };
 
 // The game's memory as of the end of a frame, for the RAM search and memory watches. Published
@@ -91,6 +94,9 @@ struct EmuStatus {
     MovieStatus movie;
     bool movie_at_end = false;
     uint64_t movie_ends = 0;  // counts playbacks that reached their end
+    bool video_recording = false;
+    std::string video_recording_path;
+    uint64_t video_recording_frames = 0;
 };
 
 
@@ -181,6 +187,15 @@ public:
         auto before_movie(speedrun::MovieStart start, const speedrun::Clock& now) -> void;
         auto movie_started(speedrun::MovieStart start) -> void;
         auto attach_movie(speedrun::Verification& v) -> void;
+
+        VideoRecorder video;
+        int record_scale = kRecordDefaultScale;
+        bool record_burn_input = true;
+        Corner record_input_corner = Corner::BottomLeft;
+        std::string record_folder = "recordings";
+        auto start_video_recording() -> std::string;
+        auto stop_video_recording() -> std::string;
+        auto capture_video() -> void;
     };
     using Command = std::function<void(Core&)>;
 

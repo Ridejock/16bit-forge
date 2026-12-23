@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <ctime>
+#include <span>
 #include <filesystem>
 
 namespace fs = std::filesystem;
@@ -150,6 +151,7 @@ auto App::init() -> bool {
     core.audio.set_volume(settings_.volume);
     core.audio.set_msu1_volume(settings_.msu1_volume);
     core.audio.set_muted(settings_.muted);
+    apply_record_settings();
     core.audio.set_rate_control(!settings_.audio_sync);
     core.audio_sync = settings_.audio_sync;
 #ifndef NDEBUG
@@ -207,6 +209,7 @@ auto App::shutdown() -> void {
     // after the join its core is ours again: the battery save is written here.
     emu_thread_.stop();
     EmuThread::Core& core = emu_thread_.core();
+    core.stop_video_recording();
     core.save_splits();
     core.audio.end_session();
     core.emu.unload();  // writes battery RAM
@@ -406,6 +409,7 @@ auto App::boot(const std::string& path) -> void {
 auto App::stop() -> void {
     if (!status_.loaded && !game_.is_open()) return;
     emu_thread_.call([](EmuThread::Core& c) {
+        c.stop_video_recording();
         c.audio.end_session();  // nothing plays or counts through the battery save
         c.emu.unload();
         c.state = RunState::Stopped;
@@ -608,7 +612,33 @@ auto App::present_game(const FrameImage& image) -> void {
     int badge_h = 0;
     Corner badge_corner = settings_.timer.corner;
     std::vector<uint32_t> badge = movie_badge(badge_w, badge_h, badge_corner);
+    const bool movie_badge_shown = !badge.empty();
     game_.show_badge(std::move(badge), badge_w, badge_h, badge_corner);
+    int input_w = 0;
+    int input_h = 0;
+    std::vector<uint32_t> input;
+    if (settings_.input_display.show) {
+        input = render_input_display(image.input, input_w, input_h);
+        if (pixels) {
+            if (pixels != overlay_.data()) overlay_ = image.pixels;
+            for (const speedrun::PortInput& port : image.input.ports) {
+                if (port.device != bitforge::Device::SuperScope) continue;
+                const bitforge::ScopeInput scope = speedrun::scope_from(port);
+                if (!scope.offscreen) {
+                    draw_scope_dot(overlay_.data(), image.width, image.height, picture_lines(image.height), scope.x, scope.y);
+                }
+            }
+            pixels = overlay_.data();
+        }
+    }
+    game_.show_input(std::move(input), input_w, input_h, settings_.input_display.corner);
+    if (status_.video_recording && !movie_badge_shown) {
+        const TextLine rec{"REC", 0xFFFF5A5A, 1};
+        int rec_w = 0;
+        int rec_h = 0;
+        std::vector<uint32_t> rec_image = render_text_block(std::span(&rec, 1), info(badge_corner).right, 0, rec_w, rec_h);
+        game_.show_badge(std::move(rec_image), rec_w, rec_h, badge_corner);
+    }
     game_.present(pixels, image.width, image.height, view_options());
 }
 
@@ -786,11 +816,22 @@ auto App::draw_menu_bar() -> void {
         }
         if (ImGui::MenuItem("Fullscreen game window", "F11", game_.is_fullscreen(), game_.is_open())) toggle_fullscreen();
         draw_fullscreen_menu();
+        if (ImGui::MenuItem("Input display", nullptr, &settings_.input_display.show)) save_settings();
+        if (ImGui::BeginMenu("Input display corner")) {
+            for (size_t i = 0; i < kCorners.size(); i++) {
+                if (ImGui::MenuItem(kCorners[i].label.data(), nullptr, settings_.input_display.corner == static_cast<Corner>(i))) {
+                    settings_.input_display.corner = static_cast<Corner>(i);
+                    save_settings();
+                }
+            }
+            ImGui::EndMenu();
+        }
         ImGui::Separator();
         draw_video_menus();
         ImGui::EndMenu();
     }
 
+    draw_record_menu();
     draw_audio_menu();
 
     if (ImGui::BeginMenu("Speedrun")) {
@@ -874,6 +915,60 @@ auto App::draw_video_menus() -> void {
         }
         ImGui::EndMenu();
     }
+}
+
+auto App::apply_record_settings() -> void {
+    emu_thread_.post([record = settings_.record, corner = settings_.input_display.corner](EmuThread::Core& c) {
+        c.record_folder = record.folder;
+        c.record_scale = record.scale;
+        c.record_burn_input = record.burn_input_display;
+        c.record_input_corner = corner;
+        if (c.video.active()) c.video.set_burn_input(record.burn_input_display, corner);
+    });
+}
+
+auto App::toggle_video_recording() -> void {
+    if (status_.video_recording) {
+        const std::string why = emu_thread_.call([](EmuThread::Core& c) { return c.stop_video_recording(); });
+        if (!why.empty()) notify(why);
+        else notify("Gameplay recording stopped");
+        return;
+    }
+    if (!status_.loaded) {
+        notify("Load a game to record gameplay");
+        return;
+    }
+    apply_record_settings();
+    const std::string why = emu_thread_.call([](EmuThread::Core& c) { return c.start_video_recording(); });
+    if (!why.empty()) notify(why);
+    else notify("Recording gameplay");
+}
+
+auto App::draw_record_menu() -> void {
+    if (!ImGui::BeginMenu("Video")) return;
+    if (ImGui::MenuItem("Record gameplay", nullptr, status_.video_recording, status_.loaded || status_.video_recording)) {
+        toggle_video_recording();
+    }
+    ImGui::SetItemTooltip("Saves every emulated frame as a PNG plus audio.wav in recordings/ next to the program.\n"
+                          "2x frames are large (about 1-3 GB per minute). Convert with the ffmpeg command in info.txt.");
+    if (ImGui::BeginMenu("Recording scale")) {
+        if (ImGui::MenuItem("1x", nullptr, settings_.record.scale == 1)) {
+            settings_.record.scale = 1;
+            apply_record_settings();
+            save_settings();
+        }
+        if (ImGui::MenuItem("2x (nearest)", nullptr, settings_.record.scale == 2)) {
+            settings_.record.scale = 2;
+            apply_record_settings();
+            save_settings();
+        }
+        ImGui::EndMenu();
+    }
+    if (ImGui::MenuItem("Burn input display into recordings", nullptr, &settings_.record.burn_input_display)) {
+        apply_record_settings();
+        save_settings();
+    }
+    ImGui::EndMenu();
 }
 
 auto App::draw_audio_menu() -> void {
@@ -1833,6 +1928,11 @@ auto App::draw_status_bar() -> void {
                               "It turns off in race mode. docs/automation-bridge.md");
     }
     draw_movie_status();
+    if (status_.video_recording) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.f, 0.35f, 0.35f, 1.f), "|  REC %llu", static_cast<unsigned long long>(status_.video_recording_frames));
+        ImGui::SetItemTooltip("Recording gameplay to %s", status_.video_recording_path.c_str());
+    }
     if (status_.rewinding) {
         ImGui::SameLine();
         ImGui::Text("|  << Rewinding (%.1f s left)", status_.rewind_seconds);

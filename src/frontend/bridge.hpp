@@ -54,6 +54,10 @@ struct BridgeEnv {
     // the command returns. Tests leave this null. `show_picture_arg` is the thread.
     void (*show_picture)(void* arg) = nullptr;
     void* show_picture_arg = nullptr;
+    // While gameplay is recording, every stepped frame is drawn and captured.
+    bool draw_every_frame = false;
+    void (*after_frame)(Emulator& emu, void* arg) = nullptr;
+    void* after_frame_arg = nullptr;
 };
 
 // "" when `line` is a command this bridge understands. Otherwise the reason,

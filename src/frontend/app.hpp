@@ -6,6 +6,7 @@
 #include "frontend/emulator.hpp"
 #include "frontend/game_window.hpp"
 #include "frontend/input.hpp"
+#include "frontend/input_display.hpp"
 #include "frontend/memory_panel.hpp"
 #include "frontend/settings.hpp"
 #include "frontend/timer_panel.hpp"
@@ -93,7 +94,10 @@ private:
     auto play_from(uint64_t id) -> void;
     auto save_moment(uint64_t id, int slot) -> void;
     auto draw_video_menus() -> void;
+    auto draw_record_menu() -> void;
     auto draw_audio_menu() -> void;
+    auto apply_record_settings() -> void;
+    auto toggle_video_recording() -> void;
     auto draw_audio_panel() -> void;
     auto draw_speed_panel() -> void;
     auto draw_cheats_panel() -> void;
