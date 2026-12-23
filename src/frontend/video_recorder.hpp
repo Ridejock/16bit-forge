@@ -12,8 +12,6 @@
 
 namespace bitforge::frontend {
 
-inline constexpr int kRecordPadWidth = 512;
-inline constexpr int kRecordPadHeight = 478;
 inline constexpr int kRecordMinScale = 1;
 inline constexpr int kRecordMaxScale = 2;
 inline constexpr int kRecordDefaultScale = 2;
@@ -52,14 +50,18 @@ public:
     auto set_volumes(int volume, int msu1_volume) -> void;
     auto set_burn_input(bool on, Corner corner) -> void;
 
-    // One emulated frame: pad to 512x478, nearest-neighbour scale, optional input display,
-    // then queue the PNG and this frame's mixed audio. Skipped when not recording.
+    // One emulated frame at the game's picture size (times scale). If a later frame is
+    // larger, the canvas grows and earlier PNGs are rewritten so the recording stays one size.
+    // Optional input display is placed on the actual picture. Skipped when not recording.
     auto capture(const Emulator& emu) -> void;
 
 private:
     struct Job;
     auto writer_loop() -> void;
     auto enqueue(Job job) -> void;
+    auto wait_idle() -> void;
+    auto grow_canvas(int width, int height) -> bool;
+    auto rewrite_frame(uint64_t index) -> bool;
 
     bool active_ = false;
     std::string folder_;
@@ -68,7 +70,9 @@ private:
     Corner input_corner_ = Corner::BottomLeft;
     int volume_ = 100;
     int msu1_volume_ = 100;
-    int width_ = 0;
+    int canvas_w_ = 0;  // native picture size of this recording so far
+    int canvas_h_ = 0;
+    int width_ = 0;     // canvas times scale, written to the PNGs
     int height_ = 0;
     uint64_t frames_ = 0;
     uint64_t samples_ = 0;

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Gameplay recording and the input display. Recording writes one PNG per emulated frame plus
 // that frame's mixed audio; the count includes fast-forward, frame advance and bridge steps,
-// skips pause and rewind, keeps a constant PNG size across a hi-res change, names the folder
+// skips pause and rewind, records a normal game at its native size, keeps a constant PNG
+// size across a hi-res change, names the folder
 // from the game and a timestamp, and still works in race mode. The input display draws the
 // input the game received (including a movie's), and sits in the chosen corner.
 // Headless, no ROM files.
@@ -86,6 +87,12 @@ auto read_info(const fs::path& path) -> std::string {
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+auto info_size_matches(const fs::path& folder, int width, int height) -> bool {
+    const std::string info = read_info(folder / "info.txt");
+    return info.find("width=" + std::to_string(width)) != std::string::npos &&
+           info.find("height=" + std::to_string(height)) != std::string::npos;
+}
+
 auto boot(Emulator& emu, const fs::path& dir, uint8_t variant = 1, bool hires = false) -> void {
     emu.set_data_dir(dir.string());
     CHECK(emu.load(test_rom::write_test_rom(variant, false, hires)));
@@ -135,7 +142,8 @@ auto test_record_counts_and_size() -> void {
     int w = 0;
     int h = 0;
     CHECK(png_size(fs::path(folder) / "frame_000001.png", w, h));
-    CHECK(w == kRecordPadWidth && h == kRecordPadHeight);
+    CHECK(w == emu.width() && h == emu.height());
+    CHECK(info_size_matches(folder, w, h));
     const std::string info = read_info(fs::path(folder) / "info.txt");
     CHECK(info.find("frames=8") != std::string::npos);
     CHECK(info.find("sample_rate=32040") != std::string::npos);
@@ -160,41 +168,66 @@ auto test_scale_2x() -> void {
     int w = 0;
     int h = 0;
     CHECK(png_size(fs::path(folder) / "frame_000001.png", w, h));
-    CHECK(w == kRecordPadWidth * 2 && h == kRecordPadHeight * 2);
+    CHECK(w == emu.width() * 2 && h == emu.height() * 2);
+}
+
+auto test_native_size() -> void {
+    const fs::path dir = scratch_dir();
+    Emulator emu;
+    boot(emu, dir, 3);
+    for (int i = 0; i < 4; i++) emu.run_frame();
+    CHECK(emu.width() == 256);
+    CHECK(emu.height() == 224 || emu.height() == 239);
+    VideoRecorder rec;
+    RecordOptions options;
+    options.parent = (dir / "recordings").string();
+    options.game = emu.rom_stem();
+    options.scale = 1;
+    options.burn_input = false;
+    CHECK(rec.start(options).empty());
+    emu.run_frame();
+    rec.capture(emu);
+    const std::string folder = rec.folder();
+    rec.stop();
+    int w = 0;
+    int h = 0;
+    CHECK(png_size(fs::path(folder) / "frame_000001.png", w, h));
+    CHECK(w == emu.width() && h == emu.height());
+    CHECK(w < 512 && h < 478);  // no black pad on a game that never grows
 }
 
 auto test_constant_size_hires() -> void {
     const fs::path dir = scratch_dir();
     Emulator lo;
     boot(lo, dir, 3, false);
+    Emulator hi;
+    boot(hi, dir, 4, true);
+    for (int i = 0; i < 8; i++) hi.run_frame();
+    CHECK(hi.width() == 512);
+
     VideoRecorder rec;
     RecordOptions options;
-    options.parent = (dir / "lo").string();
-    options.game = "lo";
+    options.parent = (dir / "recordings").string();
+    options.game = "switch";
     options.scale = 1;
     options.burn_input = false;
     CHECK(rec.start(options).empty());
     lo.run_frame();
     rec.capture(lo);
-    const std::string lo_folder = rec.folder();
-    rec.stop();
-
-    Emulator hi;
-    boot(hi, dir, 4, true);
-    options.parent = (dir / "hi").string();
-    options.game = "hi";
-    CHECK(rec.start(options).empty());
-    for (int i = 0; i < 8; i++) hi.run_frame();
+    CHECK(lo.width() == 256);
+    hi.run_frame();
     rec.capture(hi);
-    const std::string hi_folder = rec.folder();
+    lo.run_frame();
+    rec.capture(lo);  // smaller again: padded onto the grown canvas
+    const std::string folder = rec.folder();
     rec.stop();
 
-    int lw = 0, lh = 0, hw = 0, hh = 0;
-    CHECK(png_size(fs::path(lo_folder) / "frame_000001.png", lw, lh));
-    CHECK(png_size(fs::path(hi_folder) / "frame_000001.png", hw, hh));
-    CHECK(lw == hw && lh == hh);
-    CHECK(lw == kRecordPadWidth && lh == kRecordPadHeight);
-    CHECK(hi.width() == 512);
+    int w1 = 0, h1 = 0, w2 = 0, h2 = 0, w3 = 0, h3 = 0;
+    CHECK(png_size(fs::path(folder) / "frame_000001.png", w1, h1));
+    CHECK(png_size(fs::path(folder) / "frame_000002.png", w2, h2));
+    CHECK(png_size(fs::path(folder) / "frame_000003.png", w3, h3));
+    CHECK(w1 == w2 && w2 == w3 && h1 == h2 && h2 == h3);
+    CHECK(w1 == hi.width() && h1 == std::max(lo.height(), hi.height()));
 }
 
 auto test_pause_adds_nothing() -> void {
@@ -437,6 +470,7 @@ auto main() -> int {
     test_folder_name();
     test_record_counts_and_size();
     test_scale_2x();
+    test_native_size();
     test_constant_size_hires();
     test_pause_adds_nothing();
     test_input_display_content();

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "frontend/png.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -178,6 +180,81 @@ auto write_png(const std::string& path, const uint32_t* pixels, int width, int h
         }
     }
     return replace_file(tmp, dest);
+}
+
+auto be32(const uint8_t* p) -> uint32_t {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) | (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+// Undo zlib_store(): a zlib wrapper around stored deflate blocks.
+auto zlib_unstored(const uint8_t* data, size_t size, std::vector<uint8_t>& raw) -> bool {
+    if (size < 6 || data[0] != 0x78) return false;
+    size_t at = 2;
+    raw.clear();
+    for (;;) {
+        if (at + 5 > size) return false;
+        const bool last = (data[at] & 1) != 0;
+        const uint16_t n = static_cast<uint16_t>(data[at + 1] | (data[at + 2] << 8));
+        const uint16_t neg = static_cast<uint16_t>(data[at + 3] | (data[at + 4] << 8));
+        if (static_cast<uint16_t>(~n) != neg) return false;
+        at += 5;
+        if (at + n > size) return false;
+        raw.insert(raw.end(), data + at, data + at + n);
+        at += n;
+        if (last) break;
+    }
+    return at + 4 == size;
+}
+
+auto read_png(const std::string& path, std::vector<uint32_t>& pixels, int& width, int& height) -> bool {
+    pixels.clear();
+    width = height = 0;
+    const std::filesystem::path src = path_from_utf8(path);
+    if (src.empty()) return false;
+    std::ifstream in(src, std::ios::binary);
+    if (!in) return false;
+    std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const uint8_t sig[] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (file.size() < 8 || !std::equal(file.begin(), file.begin() + 8, sig)) return false;
+
+    std::vector<uint8_t> idat;
+    size_t at = 8;
+    bool saw_ihdr = false;
+    while (at + 12 <= file.size()) {
+        const uint32_t n = be32(file.data() + at);
+        if (at + 12 + n > file.size()) return false;
+        const uint8_t* type = file.data() + at + 4;
+        const uint8_t* chunk = file.data() + at + 8;
+        if (type[0] == 'I' && type[1] == 'H' && type[2] == 'D' && type[3] == 'R') {
+            if (n != 13 || chunk[8] != 8 || chunk[9] != 2) return false;
+            width = static_cast<int>(be32(chunk));
+            height = static_cast<int>(be32(chunk + 4));
+            saw_ihdr = width > 0 && height > 0;
+        } else if (type[0] == 'I' && type[1] == 'D' && type[2] == 'A' && type[3] == 'T') {
+            idat.insert(idat.end(), chunk, chunk + n);
+        } else if (type[0] == 'I' && type[1] == 'E' && type[2] == 'N' && type[3] == 'D') {
+            break;
+        }
+        at += 12 + n;
+    }
+    if (!saw_ihdr) return false;
+
+    std::vector<uint8_t> raw;
+    if (!zlib_unstored(idat.data(), idat.size(), raw)) return false;
+    const size_t stride = static_cast<size_t>(width) * 3u + 1u;
+    if (raw.size() != stride * static_cast<size_t>(height)) return false;
+    pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
+    for (int y = 0; y < height; y++) {
+        const uint8_t* row = raw.data() + stride * static_cast<size_t>(y);
+        if (row[0] != 0) return false;
+        for (int x = 0; x < width; x++) {
+            const uint8_t* src_px = row + 1 + static_cast<size_t>(x) * 3u;
+            pixels[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] =
+                0xFF000000u | (static_cast<uint32_t>(src_px[0]) << 16) | (static_cast<uint32_t>(src_px[1]) << 8) | src_px[2];
+        }
+    }
+    return true;
 }
 
 }  // namespace bitforge::frontend

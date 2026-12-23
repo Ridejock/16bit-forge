@@ -72,9 +72,11 @@ are emulated at the instruction level rather than with game-specific hacks.
   - gameplay recording (Video > Record gameplay): every emulated frame as a PNG, plus
     that frame's audio, in `recordings/<game>_<YYYYMMDD_HHMMSS>/` next to the program.
     The folder holds `frame_000001.png` …, `audio.wav` and `info.txt` with a ready-made
-    ffmpeg command for an MP4. Pictures are the core image before filters, padded to a
-    constant size and scaled 2x with nearest-neighbour (Video > Recording scale can pick
-    1x: 2x files are large, about 1-3 GB per minute). Fast-forward still records every
+    ffmpeg command for an MP4. Pictures are the core image before filters, at the game's
+    own picture size, scaled 2x with nearest-neighbour (Video > Recording scale can pick
+    1x: 2x files are large, about 1-3 GB per minute). If the game later switches hi-res
+    or interlace on, the recording grows to that larger size and earlier frames are
+    padded so every PNG in the folder stays the same size. Fast-forward still records every
     frame at normal playback speed; pause records nothing; rewind is skipped. ffmpeg is
     not required to record
   - input display (View > Input display): the buttons the game received this frame,
