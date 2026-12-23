@@ -144,6 +144,8 @@ public:
     auto set_volume(int percent) -> void { volume_ = percent; }
     auto set_msu1_volume(int percent) -> void { msu1_volume_ = percent; }  // relative to the master volume
     auto set_muted(bool muted) -> void { muted_ = muted; }
+    auto volume() const -> int { return muted_ ? 0 : volume_; }
+    auto msu1_volume() const -> int { return msu1_volume_; }
     auto stats() const -> Stats;
 
     // Recorders. Call service() once per emulation-thread iteration: it writes what the audio thread

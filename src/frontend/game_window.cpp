@@ -2,6 +2,7 @@
 #include "frontend/game_window.hpp"
 #include "frontend/app_icon.hpp"
 #include "frontend/font8x8.hpp"
+#include "frontend/input_display.hpp"
 #include "utils/logging.hpp"
 
 #include <algorithm>
@@ -136,7 +137,7 @@ auto GameWindow::create_backend(video::BackendKind wanted, const video::FilterPr
         }
     }
     backend_->set_filter(filter);
-    message_dirty_ = timer_.dirty = badge_.dirty = true;  // the new backend has no overlays yet
+    message_dirty_ = timer_.dirty = badge_.dirty = input_.dirty = true;  // the new backend has no overlays yet
     return true;
 }
 
@@ -212,7 +213,8 @@ auto GameWindow::present(const uint32_t* pixels, int width, int height, const Vi
                                  message_h_);
         message_dirty_ = false;
     }
-    for (auto [layer, image] : {std::pair{video::OverlayLayer::Timer, &timer_}, std::pair{video::OverlayLayer::Movie, &badge_}}) {
+    for (auto [layer, image] : {std::pair{video::OverlayLayer::Timer, &timer_}, std::pair{video::OverlayLayer::Input, &input_},
+                               std::pair{video::OverlayLayer::Movie, &badge_}}) {
         if (!image->dirty) continue;
         backend_->upload_overlay(layer, image->pixels.empty() ? nullptr : image->pixels.data(), image->w, image->h);
         image->dirty = false;
@@ -221,6 +223,17 @@ auto GameWindow::present(const uint32_t* pixels, int width, int height, const Vi
     video::OverlayPlacements overlays{};
     overlays[static_cast<size_t>(video::OverlayLayer::Message)] = message_placement();
     overlays[static_cast<size_t>(video::OverlayLayer::Timer)] = corner_placement(timer_, picture, kTimerHeightShare);
+    video::OverlayPlacement input_place = corner_placement(input_, picture, kInputDisplayHeightShare);
+    if (input_place.rect.w > picture.w && input_.w > 0 && picture.w > 0) {
+        const int scale = std::max(1, picture.w / input_.w);
+        input_place.rect.w = input_.w * scale;
+        input_place.rect.h = input_.h * scale;
+        const CornerInfo& c = info(input_.corner);
+        const int margin = std::min(4 * scale, std::max(0, picture.w - input_place.rect.w));
+        input_place.rect.x = c.right ? picture.x + picture.w - input_place.rect.w - margin : picture.x + margin;
+        input_place.rect.y = c.bottom ? picture.y + picture.h - input_place.rect.h - margin : picture.y + margin;
+    }
+    overlays[static_cast<size_t>(video::OverlayLayer::Input)] = input_place;
     overlays[static_cast<size_t>(video::OverlayLayer::Movie)] = corner_placement(badge_, picture, kBadgeHeightShare);
     backend_->present(picture, overlays);
 }
@@ -231,6 +244,23 @@ auto GameWindow::show_timer(std::vector<uint32_t> pixels, int width, int height,
 
 auto GameWindow::show_badge(std::vector<uint32_t> pixels, int width, int height, Corner corner) -> void {
     badge_.set(std::move(pixels), width, height, corner);
+}
+
+auto GameWindow::show_input(std::vector<uint32_t> pixels, int width, int height, Corner corner) -> void {
+    input_.set(std::move(pixels), width, height, corner);
+}
+
+auto corner_overlay_placement(int image_w, int image_h, Corner corner, const video::Viewport& picture, float height_share)
+    -> video::OverlayPlacement {
+    if (image_w <= 0 || image_h <= 0 || picture.w <= 0 || picture.h <= 0) return {};
+    const int scale = std::max(1, static_cast<int>(static_cast<float>(picture.h) * height_share / static_cast<float>(image_h)));
+    const int w = image_w * scale;
+    const int h = image_h * scale;
+    const int margin = kTimerMargin * scale;
+    const CornerInfo& c = info(corner);
+    const int x = c.right ? picture.x + picture.w - w - margin : picture.x + margin;
+    const int y = c.bottom ? picture.y + picture.h - h - margin : picture.y + margin;
+    return {{x, y, w, h}, 1.0f};
 }
 
 auto GameWindow::CornerImage::set(std::vector<uint32_t> image, int width, int height, Corner where) -> void {
@@ -246,15 +276,7 @@ auto GameWindow::CornerImage::set(std::vector<uint32_t> image, int width, int he
 // picture's height, at least 1x.
 auto GameWindow::corner_placement(const CornerImage& image, const video::Viewport& picture, float height_share)
     -> video::OverlayPlacement {
-    if (image.pixels.empty() || picture.w <= 0 || picture.h <= 0) return {};
-    const int scale = std::max(1, static_cast<int>(static_cast<float>(picture.h) * height_share / static_cast<float>(image.h)));
-    const int w = image.w * scale;
-    const int h = image.h * scale;
-    const int margin = kTimerMargin * scale;
-    const CornerInfo& c = info(image.corner);
-    const int x = c.right ? picture.x + picture.w - w - margin : picture.x + margin;
-    const int y = c.bottom ? picture.y + picture.h - h - margin : picture.y + margin;
-    return {{x, y, w, h}, 1.0f};
+    return corner_overlay_placement(image.w, image.h, image.corner, picture, height_share);
 }
 
 auto GameWindow::show_message(std::string_view text) -> void {

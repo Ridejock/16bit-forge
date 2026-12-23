@@ -28,7 +28,7 @@ inline auto test_roms_dir() -> std::string {
 
 // `variant` changes the title and the colour formula, giving distinct ROMs.
 // `interlace` sets SETINI bit 0 before the first frame, so the picture is two fields.
-inline auto make_test_rom(uint8_t variant = 0, bool interlace = false) -> std::vector<uint8_t> {
+inline auto make_test_rom(uint8_t variant = 0, bool interlace = false, bool hires = false) -> std::vector<uint8_t> {
     std::vector<uint8_t> rom(0x8000, 0xFF);
     const std::vector<uint8_t> reset = {
         0x78,                    // sei
@@ -46,6 +46,10 @@ inline auto make_test_rom(uint8_t variant = 0, bool interlace = false) -> std::v
     if (interlace) {
         const uint8_t setini[] = {0xA9, 0x01, 0x8D, 0x33, 0x21};  // lda #$01 / sta $2133
         reset_code.insert(reset_code.end(), setini, setini + sizeof(setini));
+    }
+    if (hires) {
+        const uint8_t pseudo[] = {0xA9, 0x08, 0x8D, 0x33, 0x21};  // lda #$08 / sta $2133: SETINI pseudo hi-res
+        reset_code.insert(reset_code.end(), pseudo, pseudo + sizeof(pseudo));
     }
     const uint8_t wait[] = {0xCB, 0x80, 0xFD};  // wai / bra wai
     reset_code.insert(reset_code.end(), wait, wait + sizeof(wait));
@@ -98,10 +102,10 @@ inline auto make_test_rom(uint8_t variant = 0, bool interlace = false) -> std::v
 }
 
 // Writes make_test_rom(variant) to the temp folder and returns its path.
-inline auto write_test_rom(uint8_t variant = 0, bool interlace = false) -> std::string {
+inline auto write_test_rom(uint8_t variant = 0, bool interlace = false, bool hires = false) -> std::string {
     const auto path = std::filesystem::temp_directory_path() /
-                      ("snes_test_rom_" + std::to_string(variant) + (interlace ? "_i" : "") + ".sfc");
-    const auto rom = make_test_rom(variant, interlace);
+                      ("snes_test_rom_" + std::to_string(variant) + (interlace ? "_i" : "") + (hires ? "_h" : "") + ".sfc");
+    const auto rom = make_test_rom(variant, interlace, hires);
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
     return path.string();

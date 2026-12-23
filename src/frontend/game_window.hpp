@@ -102,6 +102,8 @@ public:
     auto show_timer(std::vector<uint32_t> pixels, int width, int height, Corner corner) -> void;
     // The same for the movie badge ("REC 1234").
     auto show_badge(std::vector<uint32_t> pixels, int width, int height, Corner corner) -> void;
+    // The input display overlay, same placement rules as the timer.
+    auto show_input(std::vector<uint32_t> pixels, int width, int height, Corner corner) -> void;
 
 private:
     auto create_backend(video::BackendKind wanted, const video::FilterPreset& filter) -> bool;
@@ -139,7 +141,13 @@ private:
 
     CornerImage timer_;  // the run timer overlay
     CornerImage badge_;  // the movie's REC / PLAY badge
+    CornerImage input_;  // the input display
 };
+
+// Where an overlay of `image_w` x `image_h` sits in `picture`, scaled to about `height_share`
+// of the picture's height. Used by the timer, the movie badge and the input display.
+auto corner_overlay_placement(int image_w, int image_h, Corner corner, const video::Viewport& picture, float height_share)
+    -> video::OverlayPlacement;
 
 // Display width of the picture in base pixels, with or without the 8:7 pixel aspect.
 auto display_width(bool aspect_8_7) -> float;

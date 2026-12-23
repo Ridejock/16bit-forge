@@ -196,6 +196,7 @@ auto Emulator::run_frame() -> void {
     if (!system_) return;
     const speedrun::FrameInput in = next_input();  // a movie's power cycle reboots the game here
     if (!system_) return;
+    last_input_ = in;
     apply_input(in);
     apply_freezes();
     system_->run_frame();

@@ -33,6 +33,19 @@ struct BridgeConfig {
     int port = 0;  // 127.0.0.1 only, 1..65535
 };
 
+// [record]: gameplay video (PNG folder + WAV).
+struct RecordConfig {
+    std::string folder = "recordings";
+    int scale = 2;                 // 1 or 2; 2x nearest-neighbour
+    bool burn_input_display = true;
+};
+
+// [input_display]: buttons over the game picture. Window and recordings are independent.
+struct InputDisplayConfig {
+    bool show = false;
+    Corner corner = Corner::BottomLeft;
+};
+
 // [movie]: input movies (speedrun/movie.hpp).
 struct MovieConfig {
     bool read_only = true;                               // a state load during playback keeps playing
@@ -78,6 +91,8 @@ struct Settings {
     TimerConfig timer;                              // [timer]
     RaceConfig race;                                // [race]
     BridgeConfig bridge;                            // [bridge]
+    RecordConfig record;                            // [record]
+    InputDisplayConfig input_display;               // [input_display]
     MovieConfig movie;                              // [movie]
     WindowConfig window;                            // [window]
     bool show_timer = false;                        // the Timer tab is open

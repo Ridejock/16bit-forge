@@ -263,6 +263,33 @@ auto EmuThread::Core::end_movie_if_done() -> void {
     }
 }
 
+auto EmuThread::Core::start_video_recording() -> std::string {
+    if (!emu.loaded()) return "no game is running";
+    if (video.active()) return {};
+    RecordOptions options;
+    const std::filesystem::path parent = record_folder.empty() ? std::filesystem::path("recordings") : std::filesystem::path(record_folder);
+    options.parent = parent.is_absolute() ? parent.string() : (std::filesystem::path(emu.data_dir().empty() ? "." : emu.data_dir()) / parent).string();
+    options.game = emu.rom_stem();
+    options.scale = record_scale;
+    options.burn_input = record_burn_input;
+    options.input_corner = record_input_corner;
+    options.volume = audio.volume();
+    options.msu1_volume = audio.msu1_volume();
+    return video.start(options);
+}
+
+auto EmuThread::Core::stop_video_recording() -> std::string {
+    if (!video.active()) return {};
+    return video.stop();
+}
+
+auto EmuThread::Core::capture_video() -> void {
+    if (!video.active()) return;
+    video.set_volumes(audio.volume(), audio.msu1_volume());
+    video.set_burn_input(record_burn_input, record_input_corner);
+    video.capture(emu);
+}
+
 auto EmuThread::start() -> void {
     if (running()) return;
     input_[0].fetch_or(kConnected, std::memory_order_relaxed);  // port 1 also takes the keyboard: always plugged in
@@ -362,6 +389,7 @@ auto EmuThread::run() -> void {
         }
     }
     commands_.close_and_drain(core_);  // a call() posted just before stop() still gets its answer
+    core_.stop_video_recording();
     core_.save_splits();
     core_.audio.end_session();         // nothing plays or counts through the teardown that follows
     publish_status();
@@ -505,6 +533,7 @@ auto EmuThread::run_frames(bool fast) -> int {
         c.emu.run_frame();
         step_timer();
         snapshot_if_due();
+        c.capture_video();
         ran++;
         const auto apu = c.emu.audio_samples();
         const auto msu = c.emu.msu1_samples();
@@ -572,6 +601,7 @@ auto EmuThread::publish_frame() -> void {
     }
     image.frame = core_.emu.frame_count();
     image.test_pattern = core_.emu.loaded() && core_.emu.showing_test_pattern();
+    image.input = core_.emu.last_input();
     frames_.publish();
     {
         std::lock_guard lock(frame_mutex_);
@@ -636,6 +666,11 @@ auto EmuThread::publish_status() -> void {
     s.movie = c.emu.movie_status();
     s.movie_at_end = c.emu.movie_at_end();
     s.movie_ends = c.movie_ends;
+    s.video_recording = c.video.active();
+    if (s.video_recording) {
+        s.video_recording_path = c.video.folder();
+        s.video_recording_frames = c.video.frames();
+    }
     s.device_recording = c.audio.device_recording();
     if (s.device_recording) {
         s.device_recording_path = c.audio.device_recording_path();
