@@ -4,8 +4,9 @@ The automation bridge lets a program on this computer drive a game that 16bit Fo
 already has loaded. It is off unless you turn it on. Nothing listens on any address
 except `127.0.0.1`.
 
-The bridge pauses the game before it starts listening, then sends one reply for every
-line, including a blank one. While a client is connected the game stays paused between
+The first line on a connection must be `auth <token>`. Any other first line, a wrong
+token, or traffic that looks like HTTP closes the connection. After that, the bridge
+sends one reply for every line, including a blank one. While a client is connected the game stays paused between
 commands, and the window's Run / Pause control (Space) does not start frames. Frames
 move when the client says `step`, or when a movie is played through to the end. A step
 does not draw every frame it runs, so a client is not held to the speed of the picture.
@@ -39,10 +40,22 @@ Or set it in `16bitForge.ini`, next to the program, so it listens every time you
 ```ini
 [bridge]
 port=45454
+folder=bridge
+token=
 ```
 
 `--bridge-port` wins over the file for that run. `--bridge-port 0` leaves it off.
 The status bar shows `Bridge 127.0.0.1:45454` while it is listening.
+
+When the bridge starts it needs a session token. If `[bridge] token=` is empty, 16bit
+Forge makes a new token for that run. The token is written to `16bitForge.bridge-token`
+next to the settings file, and Emulation > Copy bridge token (or a click on Bridge in
+the status bar) copies it. Set `token=` in the ini if a client should use the same
+token every time.
+
+`folder` is the only place the bridge reads or writes files. Paths in commands are
+relative to that folder (default `bridge/` next to the program). Absolute paths,
+`..`, and a symlink that leaves the folder are refused.
 
 Load the ROM from the command line or from File > Open ROM before you rely on memory
 or movies. The bridge does not open ROM files itself.
@@ -56,10 +69,15 @@ does not. See below.
 
 - TCP to `127.0.0.1` only. One client at a time.
 - UTF-8 text. One command per line, ending in `\n` (`\r\n` is fine).
-- One reply line, also ending in `\n`. A blank line is `ERR empty`, not silence.
+- The first command must be `auth <token>`. Success is `OK authenticated`. A missing
+  or wrong token, a blank first line, or a line that is not a bridge command replies
+  `ERR unauthorized` or `ERR not a bridge command` and closes the connection.
+- After auth, one reply line, also ending in `\n`. A blank line is `ERR empty`, not silence.
 - A reply is `OK` plus the rest, or `ERR` plus a short reason.
 - Command words and button names ignore case. Paths and snapshot ids do not.
 - While race mode is on, every command replies `ERR race mode` and the connection closes.
+- A line that looks like HTTP (a request such as `POST / HTTP/1.1`, or a header such as
+  `Host: ...`) closes the connection, including after auth.
 
 Limits: a step is at most one hour of frames (216000). A `ram` read is at most 4096
 bytes. An id is at most 32 characters, from `A-Z`, `a-z`, `0-9`, `_` and `-`. At most
@@ -69,7 +87,8 @@ bytes. An id is at most 32 characters, from `A-Z`, `a-z`, `0-9`, `_` and `-`. At
 
 | Command | Reply |
 |---|---|
-| `hello` | `OK 16bit Forge <version> bridge 1` |
+| `auth <token>` | `OK authenticated` (must be first) |
+| `hello` | `OK 16bit Forge <version> bridge 2` |
 | `pause` | `OK paused frame=<n> lag=<n> movie=<off\|recording\|playing\|end>` |
 | `frames` | `OK frame=<n> lag=<n> movie=<...>` |
 | `step <n> [p1=<buttons>] [p2=<buttons>]` | `OK frame=<n> lag=<n> movie=<...>` |
@@ -134,9 +153,9 @@ produced for the frame the machine is already on. It is not a capture of the gam
 window. There is no border, no scaling, no shader and no text drawn over the
 picture. `width` and `height` are that picture's own size.
 
-The path is the rest of the line, so it may contain spaces. The command does not
-run any frames. The machine and the work-RAM hash are unchanged. It is refused in
-race mode, like every other command.
+The path is the rest of the line, so it may contain spaces. It is relative to the
+bridge folder. The command does not run any frames. The machine and the work-RAM
+hash are unchanged. It is refused in race mode, like every other command.
 
 ```text
 OK shot path/to/my shot.png frame=120 width=256 height=224
@@ -181,10 +200,13 @@ and before another `step`, or use `play hash`.
 ## Example
 
 Python's standard library is enough. The program below expects 16bit Forge to be
-running with `--bridge-port 45454` and a ROM already loaded.
+running with `--bridge-port 45454` and a ROM already loaded. It reads the session
+token from `16bitForge.bridge-token` next to the program (or paste the token from
+the UI). Paths are relative to the bridge folder.
 
 ```python
 import socket
+from pathlib import Path
 
 
 def command(sock, line):
@@ -199,7 +221,9 @@ def command(sock, line):
 
 
 def main():
+    token = Path("16bitForge.bridge-token").read_text(encoding="utf-8").strip()
     with socket.create_connection(("127.0.0.1", 45454)) as sock:
+        print(command(sock, "auth " + token))
         print(command(sock, "hello"))
         print(command(sock, "power"))
         print(command(sock, "step 60 p1=Right"))

@@ -122,6 +122,14 @@ auto test_archive() -> void {
 
     const char* digits = "123456789";
     CHECK(bitforge::crc32({reinterpret_cast<const uint8_t*>(digits), 9}) == 0xCBF43926u);
+
+    // Empty SRAM, empty movie strings and a 0-size thumbnail pass a null pointer with size 0.
+    bitforge::Archive empty_out = bitforge::Archive::saver();
+    empty_out.bytes(nullptr, 0);
+    CHECK(empty_out.ok() && empty_out.data().empty());
+    bitforge::Archive empty_in = bitforge::Archive::loader(empty_out.data());
+    empty_in.bytes(nullptr, 0);
+    CHECK(empty_in.ok() && empty_in.remaining() == 0);
 }
 
 // $4016/$4017 serial reads and the auto-joypad registers, on the bus alone.

@@ -1,0 +1,5 @@
+# ThreadSanitizer suppressions for third-party reports.
+#
+# libdbus-1 inverts mutex order between SDL_Init and SDL_Quit (input_tests).
+# That is a potential deadlock inside dbus, not a race in 16bit Forge.
+deadlock:libdbus-1.so

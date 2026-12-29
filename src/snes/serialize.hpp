@@ -53,7 +53,14 @@ public:
     }
 
     // Raw bytes (pixel buffers and other blocks whose size the caller already knows).
+    // A zero-length block is a no-op: empty vectors and strings may hand out a null pointer,
+    // and memcpy / iterator ranges on null are undefined even when the size is 0.
     auto bytes(void* data, size_t size) -> void {
+        if (size == 0) return;
+        if (data == nullptr) {
+            ok_ = false;
+            return;
+        }
         if (!loading_) {
             const auto* p = static_cast<const uint8_t*>(data);
             out_.insert(out_.end(), p, p + size);

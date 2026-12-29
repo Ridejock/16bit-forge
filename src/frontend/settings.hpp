@@ -31,6 +31,8 @@ struct RaceConfig {
 // [bridge]: localhost automation bridge (frontend/bridge.hpp). 0 = off.
 struct BridgeConfig {
     int port = 0;  // 127.0.0.1 only, 1..65535
+    std::string folder = "bridge";  // path commands stay inside this folder
+    std::string token;              // empty: generate a session token on start
 };
 
 // [record]: gameplay video (PNG folder + WAV).

@@ -22,7 +22,7 @@ namespace bitforge::frontend {
 class Emulator;
 class EmuThread;
 
-inline constexpr int kBridgeProtocol = 1;
+inline constexpr int kBridgeProtocol = 2;
 // One hour of frames at 60 per second. A single step stays inside this.
 inline constexpr int kBridgeMaxStepFrames = 60 * 3600;
 inline constexpr int kBridgeMaxRamBytes = 4096;
@@ -58,7 +58,21 @@ struct BridgeEnv {
     bool draw_every_frame = false;
     void (*after_frame)(Emulator& emu, void* arg) = nullptr;
     void* after_frame_arg = nullptr;
+    // Socket session token. Empty on start: Bridge generates one. Tests of
+    // bridge_execute() leave this empty; the listener still requires it.
+    std::string token;
+    // Folder every path command is confined to. Empty: path commands fail.
+    std::string folder;
+    // If set, start() writes the session token here (next to the settings file).
+    std::string token_file;
 };
+
+// True when `line` is HTTP or other traffic that is not this protocol.
+auto bridge_foreign_line(std::string_view line) -> bool;
+
+// Resolves `client` under `folder`. Empty result: the path is refused
+// (absolute, `..`, a symlink that leaves the folder, or no folder).
+auto bridge_confine_path(std::string_view folder, std::string_view client, bool create_parents) -> std::string;
 
 // "" when `line` is a command this bridge understands. Otherwise the reason,
 // without an "ERR " prefix (a trailing CR is ignored, as on the socket).
@@ -92,6 +106,8 @@ public:
     auto port() const -> int;
     auto client_connected() const -> bool;
     auto suspended() const -> bool;
+    auto token() const -> std::string;
+    auto folder() const -> std::string;
 
 private:
     struct Server;

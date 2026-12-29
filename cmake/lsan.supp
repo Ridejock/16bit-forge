@@ -1,0 +1,8 @@
+# LeakSanitizer suppressions for third-party allocations the tests cannot free.
+#
+# SDL3 stores the per-thread error string in TLS (SDL_GetErrBuf / SDL_SetTLS).
+# The emulation thread is a std::jthread, not an SDL_Thread, so SDL never runs
+# SDL_CleanupTLS() when that thread exits. The leftover buffers are SDL's, not
+# emulator state. See src/frontend/emu_thread.cpp (SDL_SetCurrentThreadPriority).
+leak:SDL_GetErrBuf
+leak:SDL_SetTLS

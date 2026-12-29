@@ -76,6 +76,7 @@ struct Harness {
 
     explicit Harness(bool interlace = false) : dir(scratch_dir()) {
         emu.set_data_dir(dir.string());
+        env.folder = dir.string();
         CHECK(emu.load(test_rom::write_test_rom(7, interlace)));
     }
 
@@ -176,7 +177,7 @@ auto test_commands_and_hash() -> void {
         CHECK(bare.wram_sha1_hex().empty());
         CHECK(!bare.set_playback_wram_hash("zz"));
         CHECK(bare.set_playback_wram_hash(""));
-        CHECK(bridge_execute(bare, marks, "hello", env).line == "OK 16bit Forge test bridge 1");
+        CHECK(bridge_execute(bare, marks, "hello", env).line == "OK 16bit Forge test bridge 2");
         CHECK(bridge_execute(bare, marks, "step 1", env).line == "ERR no game");
         CHECK(bridge_execute(bare, marks, "quit", env).line == "OK bye");
         CHECK(bridge_execute(bare, marks, "quit", env).close);
@@ -235,7 +236,7 @@ auto test_commands_and_hash() -> void {
     CHECK(h.run("power").line.rfind("OK power frame=0 ", 0) == 0);
 
     const fs::path movie_path = h.dir / "my run.bfm";
-    CHECK(h.run("record " + movie_path.string()).line == "OK recording " + movie_path.string());
+    CHECK(h.run("record my run.bfm").line == "OK recording my run.bfm");
     CHECK(h.run("step 1 p1=B+Right").line.find("movie=recording") != std::string::npos);
     CHECK(h.run("step 1 p2=A").line.find("movie=recording") != std::string::npos);
     CHECK(h.run("step 20 p1=0").line.find("frame=22 ") != std::string::npos);
@@ -252,7 +253,7 @@ auto test_commands_and_hash() -> void {
 
     const std::string recorded = digest_of(h.run("wram_hash").line);
     CHECK(recorded.size() == 40);
-    const std::string matched = h.run("play hash " + recorded + " " + movie_path.string()).line;
+    const std::string matched = h.run("play hash " + recorded + " my run.bfm").line;
     CHECK(matched.rfind("OK match ", 0) == 0);
     CHECK(matched.find("wram_hash=" + recorded) != std::string::npos);
     CHECK(matched.find("movie=end") != std::string::npos);
@@ -260,11 +261,11 @@ auto test_commands_and_hash() -> void {
 
     std::string upper = recorded;
     for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    CHECK(h.run("play hash " + upper + " " + movie_path.string()).line.rfind("OK match ", 0) == 0);
+    CHECK(h.run("play hash " + upper + " my run.bfm").line.rfind("OK match ", 0) == 0);
 
     std::string wrong = recorded;
     wrong[0] = wrong[0] == 'a' ? 'b' : 'a';
-    const std::string mismatch = h.run("play hash " + wrong + " " + movie_path.string()).line;
+    const std::string mismatch = h.run("play hash " + wrong + " my run.bfm").line;
     CHECK(mismatch.rfind("ERR mismatch ", 0) == 0);
     CHECK(mismatch.find("wram_hash=" + recorded) != std::string::npos);
     CHECK(mismatch.find("expected=" + wrong) != std::string::npos);
@@ -275,17 +276,17 @@ auto test_commands_and_hash() -> void {
     CHECK(h.run("step 5 p1=B").line.find("movie=end") != std::string::npos);
     CHECK(h.emu.frame_count() == at_end);
     CHECK(h.run("stop").line.rfind("OK stopped frames=22", 0) == 0);
-    CHECK(h.run("play " + (h.dir / "missing.bfm").string()).line.rfind("ERR ", 0) == 0);
+    CHECK(h.run("play missing.bfm").line.rfind("ERR ", 0) == 0);
 
     {
         // The previous movie cannot be written (its path is a folder). Recording must not start.
         const fs::path blocked = h.dir / "blocked.bfm";
-        CHECK(h.run("record " + blocked.string()).line.rfind("OK recording ", 0) == 0);
+        CHECK(h.run("record blocked.bfm").line.rfind("OK recording ", 0) == 0);
         CHECK(h.run("step 2 p1=A").line.find("movie=recording") != std::string::npos);
         std::error_code ec;
         fs::remove(blocked, ec);
         fs::create_directories(blocked);
-        const BridgeReply again = h.run("record " + (h.dir / "next.bfm").string());
+        const BridgeReply again = h.run("record next.bfm");
         CHECK(again.line.rfind("ERR could not write ", 0) == 0);
         CHECK(h.emu.movie_mode() == MovieMode::Off);
         fs::remove_all(blocked, ec);
@@ -293,7 +294,7 @@ auto test_commands_and_hash() -> void {
 
     const fs::path state_movie = h.dir / "from-state.bfm";
     CHECK(h.run("step 2").line.find("frame=") != std::string::npos);
-    CHECK(h.run("record_state " + state_movie.string()).line.rfind("OK recording ", 0) == 0);
+    CHECK(h.run("record_state from-state.bfm").line.rfind("OK recording ", 0) == 0);
     CHECK(h.emu.movie().start == speedrun::MovieStart::SaveState);
     CHECK(h.run("step 1 p1=A").line.find("movie=recording") != std::string::npos);
     CHECK(h.run("stop").line == "OK stopped frames=1");
@@ -309,7 +310,7 @@ auto test_commands_and_hash() -> void {
     }
     CHECK(h.emu.frame_count() == 0);  // nothing stepped
     h.emu.set_race(false);
-    CHECK(h.run("hello").line == "OK 16bit Forge test bridge 1");
+    CHECK(h.run("hello").line == "OK 16bit Forge test bridge 2");
     CHECK(h.run("nope").line == "ERR unknown command");
 }
 
@@ -433,22 +434,22 @@ auto test_interlace_weave_matches() -> void {
 auto test_republish() -> void {
     Harness h;
     const fs::path movie = h.dir / "republish.bfm";
-    const BridgeReply recording = h.run("record " + movie.string());
-    CHECK(recording.line == "OK recording " + movie.string());
+    const BridgeReply recording = h.run("record republish.bfm");
+    CHECK(recording.line == "OK recording republish.bfm");
     CHECK(recording.picture);  // power-on recording boots the machine
     CHECK(h.run("step 4 p1=B").picture);
     CHECK(h.run("stop").line == "OK stopped frames=4");
-    const BridgeReply from_state = h.run("record_state " + (h.dir / "from-state.bfm").string());
+    const BridgeReply from_state = h.run("record_state from-state.bfm");
     CHECK(from_state.line.rfind("OK recording ", 0) == 0);
     CHECK(!from_state.picture);  // the machine itself did not change
     CHECK(h.run("stop").line == "OK stopped frames=0");
 
-    const BridgeReply playing = h.run("play " + movie.string());
+    const BridgeReply playing = h.run("play republish.bfm");
     CHECK(playing.line.rfind("OK playing frames=", 0) == 0);
     CHECK(playing.picture);
 
     const std::string wrong(40, '0');
-    const BridgeReply mismatch = h.run("play hash " + wrong + " " + movie.string());
+    const BridgeReply mismatch = h.run("play hash " + wrong + " republish.bfm");
     CHECK(mismatch.line.rfind("ERR mismatch ", 0) == 0);
     CHECK(mismatch.picture);  // the movie was installed, then the hash failed
     CHECK(h.run("stop").line.rfind("OK stopped ", 0) == 0);
@@ -491,8 +492,8 @@ auto test_shot() -> void {
     const fs::path early = h.dir / "early.png";
     const int boot_w = h.emu.width();
     const int boot_h = h.emu.height();
-    CHECK(h.run("shot " + early.string()).line ==
-          "OK shot " + early.string() + " frame=0 width=" + std::to_string(boot_w) + " height=" + std::to_string(boot_h));
+    CHECK(h.run("shot early.png").line ==
+          "OK shot early.png frame=0 width=" + std::to_string(boot_w) + " height=" + std::to_string(boot_h));
     CHECK(h.emu.frame_count() == 0);  // shot did not run a frame
     CHECK(fs::is_regular_file(early));
 
@@ -505,8 +506,8 @@ auto test_shot() -> void {
     const uint32_t px = h.emu.framebuffer()[0];
 
     const fs::path file = h.dir / "my shot.png";
-    const std::string reply = h.run("shot " + file.string()).line;
-    CHECK(reply == "OK shot " + file.string() + " frame=" + std::to_string(frame) + " width=" + std::to_string(w) +
+    const std::string reply = h.run("shot my shot.png").line;
+    CHECK(reply == "OK shot my shot.png frame=" + std::to_string(frame) + " width=" + std::to_string(w) +
                        " height=" + std::to_string(height));
     CHECK(h.emu.frame_count() == frame);
     CHECK(h.emu.wram_sha1_hex() == hash);
@@ -529,8 +530,8 @@ auto test_shot() -> void {
         std::ofstream marker(keep, std::ios::binary | std::ios::trunc);
         marker << "KEEPME";
     }
-    const std::string keep_reply = h.run("shot " + keep.string()).line;
-    CHECK(keep_reply.rfind("OK shot " + keep.string() + " frame=", 0) == 0);
+    const std::string keep_reply = h.run("shot keep.png").line;
+    CHECK(keep_reply.rfind("OK shot keep.png frame=", 0) == 0);
     const std::vector<uint8_t> replaced = read_all(keep);
     CHECK(replaced.size() > 8 && replaced[0] == 0x89 && replaced[1] == 'P');
     fs::path keep_tmp = keep;
@@ -539,7 +540,7 @@ auto test_shot() -> void {
 
     const fs::path blocked = h.dir / "blocked.png";
     fs::create_directories(blocked);
-    CHECK(h.run("shot " + blocked.string()).line == "ERR could not write " + blocked.string());
+    CHECK(h.run("shot blocked.png").line == "ERR could not write blocked.png");
     CHECK(fs::is_directory(blocked));
     fs::path blocked_tmp = blocked;
     blocked_tmp += ".tmp";
@@ -548,8 +549,7 @@ auto test_shot() -> void {
     CHECK(h.emu.wram_sha1_hex() == hash);
 
     const fs::path cafe = h.dir / fs::path(std::u8string(u8"caf\u00e9.png"));
-    const std::u8string cafe_u8 = cafe.u8string();
-    const std::string cafe_utf8(reinterpret_cast<const char*>(cafe_u8.data()), cafe_u8.size());
+    const std::string cafe_utf8 = "caf\xc3\xa9.png";
     const std::string cafe_reply = h.run("shot " + cafe_utf8).line;
     CHECK(cafe_reply == "OK shot " + cafe_utf8 + " frame=" + std::to_string(frame) + " width=" + std::to_string(w) +
                             " height=" + std::to_string(height));
@@ -777,9 +777,14 @@ auto test_listener() -> void {
     const int port = free_port();
     CHECK(port > 0);
     Bridge bridge;
-    const BridgeEnv env{"16bit Forge test", "bridge-test"};
+    BridgeEnv env{"16bit Forge test", "bridge-test"};
+    env.token = "test-token";
+    env.folder = (dir / "bridge").string();
+    env.token_file = (dir / "16bitForge.bridge-token").string();
     // Race mode already on: the port is configured, but nothing accepts yet.
     CHECK(bridge.start(thread, port, env, true));
+    CHECK(bridge.token() == "test-token");
+    CHECK(fs::is_regular_file(env.token_file));
     CHECK(bridge.suspended());
     CHECK(!bridge.listening());
     {
@@ -802,8 +807,9 @@ auto test_listener() -> void {
 
     // A command pauses a running core, on the emulation thread.
     thread.call([](EmuThread::Core& core) { core.state = RunState::Running; });
+    CHECK(client.command("auth test-token") == "OK authenticated");
     const std::string hello = client.command("hello");
-    CHECK(hello == "OK 16bit Forge test bridge 1");
+    CHECK(hello == "OK 16bit Forge test bridge 2");
     const bool paused = thread.call([](EmuThread::Core& core) { return core.state == RunState::Paused; });
     CHECK(paused);
 
@@ -845,6 +851,7 @@ auto test_listener() -> void {
     CHECK(wait_until([&] { return bridge.listening(); }));
     Client after_race;
     CHECK(wait_until([&] { return after_race.connect_to(port); }));
+    CHECK(after_race.command("auth test-token") == "OK authenticated");
     CHECK(after_race.command("hello").rfind("OK ", 0) == 0);
     // Race mode on the core, without going through the UI: the next command is refused
     // and the connection closes. App::set_race does this suspend itself before the restart.
@@ -852,6 +859,96 @@ auto test_listener() -> void {
     CHECK(after_race.command("frames") == "ERR race mode");
     const uint64_t raced = thread.call([](EmuThread::Core& core) { return core.emu.frame_count(); });
     CHECK(raced == 0);
+
+    bridge.stop();
+    thread.stop();
+    SDL_Quit();
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+auto test_token_http_and_paths() -> void {
+#ifdef _WIN32
+    WSADATA data{};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &data) == 0);
+#endif
+    CHECK(bridge_foreign_line("POST / HTTP/1.1"));
+    CHECK(bridge_foreign_line("Host: 127.0.0.1"));
+    CHECK(bridge_foreign_line("GET /"));
+    CHECK(!bridge_foreign_line("hello"));
+    CHECK(!bridge_foreign_line("auth test-token"));
+    CHECK(!bridge_foreign_line("shot my shot.png"));
+
+    const fs::path dir = scratch_dir();
+    CHECK(fs::path(bridge_confine_path(dir.string(), "shot.png", true)) == (dir / "shot.png"));
+    CHECK(fs::path(bridge_confine_path(dir.string(), "sub/run.bfm", true)) == (dir / "sub" / "run.bfm"));
+    CHECK(bridge_confine_path(dir.string(), "../escape.png", true).empty());
+    CHECK(bridge_confine_path(dir.string(), (dir / "abs.png").string(), true).empty());
+#ifndef _WIN32
+    const fs::path outside = scratch_dir();
+    fs::create_directory_symlink(outside, dir / "escape");
+    CHECK(bridge_confine_path(dir.string(), "escape/x.png", true).empty());
+#endif
+
+    Harness h;
+    CHECK(h.run("shot ../escape.png").line == "ERR bad path");
+    CHECK(h.run("shot " + (h.dir / "abs.png").string()).line == "ERR bad path");
+    CHECK(h.run("record ../x.bfm").line == "ERR bad path");
+    CHECK(!fs::exists(h.dir.parent_path() / "escape.png"));
+
+    CHECK(SDL_Init(0));
+    const std::string rom = test_rom::write_test_rom(9);
+    EmuThread thread;
+    thread.core().emu.set_data_dir(dir.string());
+    CHECK(thread.core().emu.load(rom));
+    thread.core().state = RunState::Paused;
+    thread.start();
+
+    const int port = free_port();
+    CHECK(port > 0);
+    Bridge bridge;
+    BridgeEnv env{"16bit Forge test", "bridge-test"};
+    env.token = "session-token";
+    env.folder = (dir / "bridge").string();
+    CHECK(bridge.start(thread, port, env, false));
+    CHECK(wait_until([&] { return bridge.listening(); }));
+
+    {
+        Client client;
+        CHECK(wait_until([&] { return client.connect_to(port); }));
+        CHECK(client.command("hello") == "ERR unauthorized");
+        CHECK(!client.read_line());
+        CHECK(wait_until([&] { return !bridge.client_connected(); }));
+    }
+    {
+        Client client;
+        CHECK(wait_until([&] { return client.connect_to(port); }));
+        CHECK(client.command("auth wrong") == "ERR unauthorized");
+        CHECK(!client.read_line());
+        CHECK(wait_until([&] { return !bridge.client_connected(); }));
+    }
+    {
+        Client client;
+        CHECK(wait_until([&] { return client.connect_to(port); }));
+        CHECK(client.send_line("POST / HTTP/1.1"));
+        const auto reply = client.read_line();
+        CHECK(reply && *reply == "ERR not a bridge command");
+        CHECK(!client.read_line());
+        CHECK(!fs::exists("/tmp/evil.bfm"));
+        CHECK(!fs::exists(fs::path(env.folder) / "evil.bfm"));
+        CHECK(wait_until([&] { return !bridge.client_connected(); }));
+    }
+    {
+        Client client;
+        CHECK(wait_until([&] { return client.connect_to(port); }));
+        CHECK(client.command("auth session-token") == "OK authenticated");
+        CHECK(client.command("hello").rfind("OK ", 0) == 0);
+        CHECK(client.command("shot inside.png").rfind("OK shot inside.png ", 0) == 0);
+        CHECK(fs::is_regular_file(fs::path(env.folder) / "inside.png"));
+        CHECK(client.command("shot ../outside.png") == "ERR bad path");
+        CHECK(client.command("quit") == "OK bye");
+    }
 
     bridge.stop();
     thread.stop();
@@ -876,6 +973,7 @@ int main() {
         {"State changes republish the picture", test_republish},
         {"shot writes a PNG and leaves the machine", test_shot},
         {"Listener: loopback, pause, race disconnect", test_listener},
+        {"Token, HTTP disconnect, path confinement", test_token_http_and_paths},
     };
     int failed = 0;
     for (const auto& t : tests) {

@@ -17,9 +17,18 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # ThreadSanitizer build (GCC/Clang) for the threading tests: cmake -DBITFORGE_TSAN=ON. Covers SDL too.
 option(BITFORGE_TSAN "Build everything with -fsanitize=thread" OFF)
+# AddressSanitizer + UndefinedBehaviorSanitizer (GCC/Clang): cmake -DBITFORGE_ASAN=ON. Covers SDL too.
+option(BITFORGE_ASAN "Build everything with -fsanitize=address,undefined" OFF)
+if(BITFORGE_ASAN AND BITFORGE_TSAN)
+    message(FATAL_ERROR "BITFORGE_ASAN and BITFORGE_TSAN cannot be combined")
+endif()
 if(BITFORGE_TSAN AND NOT MSVC)
     add_compile_options(-fsanitize=thread -g)
     add_link_options(-fsanitize=thread)
+endif()
+if(BITFORGE_ASAN AND NOT MSVC)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=address,undefined)
 endif()
 
 include(FetchContent)

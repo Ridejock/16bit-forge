@@ -86,9 +86,12 @@ are emulated at the instruction level rather than with game-specific hacks.
     (default: opposite the timer overlay)
   - log panel with per-component trace channels
   - automation bridge (off unless you ask): `--bridge-port N` or `[bridge] port=` in the
-    settings file listens on `127.0.0.1` only. Another program can pause, step frames with
-    a held controller, read WRAM or SRAM, keep in-memory snapshots, hash WRAM, and record
-    or play a `.bfm`. Race mode closes it. See [docs/automation-bridge.md](docs/automation-bridge.md)
+    settings file listens on `127.0.0.1` only. The first command must be `auth` with the
+    session token (status bar, Emulation > Copy bridge token, or `16bitForge.bridge-token`
+    next to the settings file). Another program can pause, step frames with a held
+    controller, read WRAM or SRAM, keep in-memory snapshots, hash WRAM, and record or play
+    a `.bfm` inside the bridge folder. Race mode closes it. See
+    [docs/automation-bridge.md](docs/automation-bridge.md)
 - **Controllers** - keyboard and gamepads (hotplug, press-to-bind), Multitap (up to 5
   players), Mouse and Super Scope.
 
@@ -161,7 +164,8 @@ Command line: `16bitForge [rom.sfc] [--renderer gpu|sdl] [--filter <preset>]
 [--screenshot out.bmp] [--exit-after-frames N] [--record-audio out.wav]
 [--bridge-port N]`. `N` is a port on this computer only (`127.0.0.1`); `0` leaves the
 bridge off. A port in the settings file (`[bridge] port=`) does the same when the flag
-is not given.
+is not given. `[bridge] folder=` is where movie and screenshot paths land;
+`[bridge] token=` pins the session token (empty: a new token each start).
 
 ## Building
 

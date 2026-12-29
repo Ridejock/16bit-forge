@@ -29,13 +29,19 @@
 #include "utils/logging.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <thread>
 #include <utility>
+
+namespace fs = std::filesystem;
 
 namespace bitforge::frontend {
 
@@ -177,6 +183,42 @@ auto cancelled(const BridgeEnv& env) -> bool {
     return env.cancel != nullptr && env.cancel->load(std::memory_order_relaxed);
 }
 
+auto http_method(std::string_view word) -> bool {
+    static constexpr std::string_view kMethods[] = {"GET", "POST", "PUT", "HEAD", "OPTIONS", "DELETE", "PATCH", "CONNECT", "TRACE"};
+    for (const std::string_view method : kMethods) {
+        if (word.size() >= method.size() && eq_ignore_case(word.substr(0, method.size()), method) &&
+            (word.size() == method.size() || word[method.size()] == ' ' || word[method.size()] == '\t')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto looks_like_http_header(std::string_view line) -> bool {
+    const size_t colon = line.find(':');
+    if (colon == std::string_view::npos || colon == 0) return false;
+    for (size_t i = 0; i < colon; i++) {
+        const unsigned char c = static_cast<unsigned char>(line[i]);
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+        if (!ok) return false;
+    }
+    return colon + 1 < line.size() && (line[colon + 1] == ' ' || line[colon + 1] == '\t');
+}
+
+auto path_inside(const fs::path& root, const fs::path& candidate) -> bool {
+    std::error_code ec;
+    const fs::path base = fs::weakly_canonical(root, ec);
+    if (ec) return false;
+    const fs::path resolved = fs::weakly_canonical(candidate, ec);
+    if (ec) return false;
+    const fs::path rel = resolved.lexically_relative(base);
+    if (rel.empty() || rel.is_absolute()) return false;
+    for (const fs::path& part : rel) {
+        if (part == "..") return false;
+    }
+    return true;
+}
+
 enum class Cmd : uint8_t {
     Hello, Pause, Frames, Step, Ram, Hash, Shot, Save, Load, Free, Record, Stop, Play, Reset, Power, Quit
 };
@@ -191,6 +233,7 @@ struct Command {
     uint32_t length = 0;
     std::string id;
     std::string path;
+    std::string io_path;
     std::string hash;
     bool from_state = false;
 };
@@ -531,7 +574,50 @@ auto to_hex(std::span<const uint8_t> bytes) -> std::string {
 
 auto need_game(const Emulator& emu) -> bool { return emu.loaded(); }
 
+auto resolve_command_path(Command& cmd, const BridgeEnv& env, bool create_parents) -> std::string {
+    const std::string resolved = bridge_confine_path(env.folder, cmd.path, create_parents);
+    if (resolved.empty()) return "bad path";
+    cmd.io_path = resolved;
+    return {};
+}
+
 }  // namespace
+
+auto bridge_foreign_line(std::string_view line) -> bool {
+    line = trim_end(line);
+    if (line.empty()) return false;
+    for (unsigned char c : line) {
+        if (c < 0x20 && c != '\t') return true;
+    }
+    if (looks_like_http_header(line)) return true;
+    std::string_view rest = line;
+    if (http_method(next_word(rest))) return true;
+    return line.find(" HTTP/") != std::string_view::npos;
+}
+
+auto bridge_confine_path(std::string_view folder, std::string_view client, bool create_parents) -> std::string {
+    if (folder.empty() || client.empty()) return {};
+    if (client.find('\0') != std::string_view::npos) return {};
+    const fs::path asked{std::string(client)};
+    if (asked.empty() || asked.is_absolute() || asked.has_root_name() || asked.has_root_directory()) return {};
+    for (const fs::path& part : asked) {
+        if (part.empty() || part == "." || part == "..") return {};
+    }
+    std::error_code ec;
+    fs::path root = fs::path(std::string(folder));
+    if (create_parents) fs::create_directories(root, ec);
+    if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) return {};
+    const fs::path dest = root / asked;
+    const fs::path parent = dest.parent_path();
+    if (create_parents) {
+        fs::create_directories(parent, ec);
+        if (ec) return {};
+    }
+    if (!path_inside(root, parent) || !path_inside(root, dest)) return {};
+    if (fs::exists(dest, ec) && fs::is_symlink(dest, ec) && !path_inside(root, dest)) return {};
+    // Clients may send `sub/file`; return the host's preferred separators.
+    return dest.lexically_normal().make_preferred().string();
+}
 
 auto bridge_command_error(std::string_view line) -> std::string {
     Command cmd;
@@ -564,13 +650,14 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
     }
     case Cmd::Shot: {
         if (!need_game(emu)) return err_line("no game");
+        if (const std::string why = resolve_command_path(cmd, env, true); !why.empty()) return err_line(why);
         const uint32_t* pixels = emu.framebuffer();
         const int w = emu.width();
         const int h = emu.height();
         if (!pixels || w < 1 || h < 1) return err_line("no picture");
         // The core's picture for the frame already showing, not the game window
         // (no shader, no overlay). No frame runs, so the machine and its hash stay put.
-        if (!write_png(cmd.path, pixels, w, h)) return err_line("could not write " + cmd.path);
+        if (!write_png(cmd.io_path, pixels, w, h)) return err_line("could not write " + cmd.path);
         return ok_line("shot " + cmd.path + " frame=" + std::to_string(emu.frame_count()) + " width=" + std::to_string(w) +
                        " height=" + std::to_string(h));
     }
@@ -620,8 +707,9 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
         return ok_line("freed " + cmd.id);
     case Cmd::Record: {
         if (!need_game(emu)) return err_line("no game");
+        if (const std::string why = resolve_command_path(cmd, env, true); !why.empty()) return err_line(why);
         const speedrun::MovieStart start = cmd.from_state ? speedrun::MovieStart::SaveState : speedrun::MovieStart::PowerOn;
-        const std::string why = emu.record_movie(start, cmd.path, {env.version, env.author});
+        const std::string why = emu.record_movie(start, cmd.io_path, {env.version, env.author});
         if (!why.empty()) return err_line(why);
         BridgeReply reply = ok_line("recording " + cmd.path);
         // Power-on recording boots the machine, so the window's old picture is gone.
@@ -637,10 +725,11 @@ auto bridge_execute(Emulator& emu, BridgeMarks& marks, std::string_view line, co
     }
     case Cmd::Play: {
         if (!need_game(emu)) return err_line("no game");
+        if (const std::string why = resolve_command_path(cmd, env, false); !why.empty()) return err_line(why);
         speedrun::Movie movie;
-        if (const std::string why = speedrun::read_movie(cmd.path, movie); !why.empty()) return err_line(why);
+        if (const std::string why = speedrun::read_movie(cmd.io_path, movie); !why.empty()) return err_line(why);
         const uint64_t total = movie.frames.size();
-        if (const std::string why = emu.play_movie(std::move(movie), cmd.path); !why.empty()) return err_line(why);
+        if (const std::string why = emu.play_movie(std::move(movie), cmd.io_path); !why.empty()) return err_line(why);
         // The movie is installed (a power-on or a saved machine). The window must show it
         // even when the hash check then fails or no frames are run.
         if (cmd.hash.empty()) return show(ok_line("playing frames=" + std::to_string(total)));
@@ -876,6 +965,7 @@ struct Bridge::Server {
         // Pause before the first command so the game cannot run ahead of it.
         dispatch("pause");
         std::string pending;
+        bool authed = false;
         while (!stop.load(std::memory_order_relaxed) && !suspended.load(std::memory_order_relaxed)) {
             bool too_long = false;
             const std::optional<std::string> line = read_line(fd, pending, too_long, stop, suspended);
@@ -884,6 +974,38 @@ struct Bridge::Server {
                 break;
             }
             if (!line) break;
+            if (bridge_foreign_line(*line)) {
+                write_line(fd, "ERR not a bridge command");
+                break;
+            }
+            if (!authed) {
+                std::string_view rest = *line;
+                while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+                const bool named = rest.size() >= 4 && (rest[0] == 'a' || rest[0] == 'A') && (rest[1] == 'u' || rest[1] == 'U') &&
+                                   (rest[2] == 't' || rest[2] == 'T') && (rest[3] == 'h' || rest[3] == 'H') &&
+                                   (rest.size() == 4 || rest[4] == ' ' || rest[4] == '\t');
+                std::string_view given;
+                if (named) {
+                    given = rest.substr(4);
+                    while (!given.empty() && (given.front() == ' ' || given.front() == '\t')) given.remove_prefix(1);
+                    while (!given.empty() && (given.back() == ' ' || given.back() == '\t' || given.back() == '\r')) given.remove_suffix(1);
+                }
+                bool match = named && given.size() == env.token.size();
+                unsigned char diff = 0;
+                if (match) {
+                    for (size_t i = 0; i < given.size(); i++) {
+                        diff = static_cast<unsigned char>(diff | (static_cast<unsigned char>(given[i]) ^ static_cast<unsigned char>(env.token[i])));
+                    }
+                    match = diff == 0;
+                }
+                if (!match) {
+                    write_line(fd, "ERR unauthorized");
+                    break;
+                }
+                authed = true;
+                if (!write_line(fd, "OK authenticated")) break;
+                continue;
+            }
             const BridgeReply reply = dispatch(*line);
             if (!write_line(fd, reply.line)) break;
             if (reply.close) break;
@@ -969,6 +1091,26 @@ auto Bridge::start(EmuThread& emu, int port, BridgeEnv env, bool race_suspended)
     server_->env.cancel = &server_->suspended;  // stable: server_ is not moved after this
     server_->env.show_picture = [](void* arg) { static_cast<EmuThread*>(arg)->publish_picture(); };
     server_->env.show_picture_arg = &emu;
+    if (server_->env.token.empty()) {
+        std::array<uint8_t, 16> bytes{};
+        std::random_device rd;
+        static constexpr char kHex[] = "0123456789abcdef";
+        server_->env.token.resize(32);
+        for (size_t i = 0; i < bytes.size(); i++) {
+            bytes[i] = static_cast<uint8_t>(rd());
+            server_->env.token[i * 2] = kHex[bytes[i] >> 4];
+            server_->env.token[i * 2 + 1] = kHex[bytes[i] & 0x0F];
+        }
+    }
+    if (!server_->env.folder.empty()) {
+        std::error_code ec;
+        fs::create_directories(server_->env.folder, ec);
+    }
+    if (!server_->env.token_file.empty()) {
+        std::ofstream out(server_->env.token_file, std::ios::binary | std::ios::trunc);
+        if (out) out << server_->env.token << '\n';
+        else utils::Logger::error("Automation bridge could not write the session token file");
+    }
     server_->configured_port = port;
     server_->suspended.store(race_suspended, std::memory_order_release);
     if (!race_suspended) server_->pause_machine();
@@ -1020,5 +1162,9 @@ auto Bridge::port() const -> int { return server_ ? server_->configured_port : 0
 auto Bridge::client_connected() const -> bool { return server_ && server_->client.load(std::memory_order_acquire); }
 
 auto Bridge::suspended() const -> bool { return server_ && server_->suspended.load(std::memory_order_acquire); }
+
+auto Bridge::token() const -> std::string { return server_ ? server_->env.token : std::string(); }
+
+auto Bridge::folder() const -> std::string { return server_ ? server_->env.folder : std::string(); }
 
 }  // namespace bitforge::frontend

@@ -261,10 +261,18 @@ auto App::run(const LaunchOptions& options) -> int {
     emu_thread_.start();
     if (bridge_port > 0) {
         const bool race = settings_.race.enabled;
-        if (!bridge_.start(emu_thread_, bridge_port, {running_version(), settings_.movie.author}, race)) {
+        BridgeEnv env{running_version(), settings_.movie.author};
+        env.token = settings_.bridge.token;
+        const fs::path folder = fs::path(settings_.bridge.folder);
+        env.folder = (folder.is_absolute() ? folder : fs::path(base_dir_) / folder).string();
+        env.token_file = (fs::path(base_dir_) / (std::string(BITFORGE_EXE_NAME) + ".bridge-token")).string();
+        if (!bridge_.start(emu_thread_, bridge_port, env, race)) {
             utils::Logger::error("Automation bridge did not start");
         } else if (race) {
             utils::Logger::info("Automation bridge is off: race mode is on");
+        } else {
+            utils::Logger::info("Automation bridge token is in %s (click Bridge in the status bar to copy it)",
+                                env.token_file.c_str());
         }
     }
 
@@ -793,6 +801,10 @@ auto App::draw_menu_bar() -> void {
         ImGui::MenuItem("Controls", nullptr, &show_controls_);
         ImGui::MenuItem("Rewind / Fast-forward", nullptr, &show_speed_);
         ImGui::MenuItem("Cheats", nullptr, &show_cheats_);
+        if (ImGui::MenuItem("Copy bridge token", nullptr, false, !bridge_.token().empty())) {
+            ImGui::SetClipboardText(bridge_.token().c_str());
+            notify("Bridge token copied");
+        }
         ImGui::EndMenu();
     }
 
@@ -1924,7 +1936,9 @@ auto App::draw_status_bar() -> void {
     if (bridge_.listening()) {
         ImGui::SameLine();
         ImGui::Text("|  Bridge 127.0.0.1:%d", bridge_.port());
+        if (ImGui::IsItemClicked()) ImGui::SetClipboardText(bridge_.token().c_str());
         ImGui::SetItemTooltip("Automation bridge: a program on this computer can drive the loaded game.\n"
+                              "The first command must be auth <token>. Click to copy the session token.\n"
                               "It turns off in race mode. docs/automation-bridge.md");
     }
     draw_movie_status();
