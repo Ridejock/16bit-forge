@@ -77,6 +77,7 @@ constexpr double kSpeedRewindS = 1.0;
 constexpr double kSpeedScriptS =
     kSpeedWarmupS + kSpeedPhaseS + kSpeedPhaseS + kSpeedSettleS + kSpeedRecoverS + kSpeedRewindS;
 
+#if !BITFORGE_SKIP_TIMING
 auto count_underrun_warnings() -> int {
     int n = 0;
     const int lines = bitforge::utils::Logger::line_count();
@@ -89,6 +90,7 @@ auto count_underrun_warnings() -> int {
     }
     return n;
 }
+#endif
 
 // Temporarily show Warning lines in the System ring so tests can see underrun reports.
 struct UnderrunLogCapture {
@@ -649,8 +651,8 @@ auto test_harness_speed() -> void {
     CHECK(r.recover_seen);
     CHECK(r.recover_underruns == 0);
     CHECK(r.recover_silence_ms <= 0.0);
-#endif
     CHECK(count_underrun_warnings() == 0);  // none while fast-forward/rewind is on, or in the settle after
+#endif
 }
 
 // Race mode on the emulation thread: turning it on mid-run resets the attempt and power-cycles

@@ -615,7 +615,8 @@ auto bridge_confine_path(std::string_view folder, std::string_view client, bool 
     }
     if (!path_inside(root, parent) || !path_inside(root, dest)) return {};
     if (fs::exists(dest, ec) && fs::is_symlink(dest, ec) && !path_inside(root, dest)) return {};
-    return dest.string();
+    // Clients may send `sub/file`; return the host's preferred separators.
+    return dest.lexically_normal().make_preferred().string();
 }
 
 auto bridge_command_error(std::string_view line) -> std::string {

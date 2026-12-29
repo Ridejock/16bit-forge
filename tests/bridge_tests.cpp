@@ -881,8 +881,8 @@ auto test_token_http_and_paths() -> void {
     CHECK(!bridge_foreign_line("shot my shot.png"));
 
     const fs::path dir = scratch_dir();
-    CHECK(bridge_confine_path(dir.string(), "shot.png", true) == (dir / "shot.png").string());
-    CHECK(bridge_confine_path(dir.string(), "sub/run.bfm", true) == (dir / "sub" / "run.bfm").string());
+    CHECK(fs::path(bridge_confine_path(dir.string(), "shot.png", true)) == (dir / "shot.png"));
+    CHECK(fs::path(bridge_confine_path(dir.string(), "sub/run.bfm", true)) == (dir / "sub" / "run.bfm"));
     CHECK(bridge_confine_path(dir.string(), "../escape.png", true).empty());
     CHECK(bridge_confine_path(dir.string(), (dir / "abs.png").string(), true).empty());
 #ifndef _WIN32
