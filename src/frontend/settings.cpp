@@ -218,6 +218,8 @@ auto Settings::load(const std::string& path) -> void {
             if (key == "verification_file") race.write_verification = parse_bool(value);
         } else if (section == "bridge") {
             if (key == "port") parse_int(value, 0, 65535, bridge.port);
+            if (key == "folder" && !value.empty()) bridge.folder = value;
+            if (key == "token") bridge.token = value;
         } else if (section == "record") {
             if (key == "folder" && !value.empty()) record.folder = value;
             if (key == "scale") parse_int(value, 1, 2, record.scale);
@@ -302,7 +304,9 @@ auto Settings::save(const std::string& path) const -> bool {
         << "verification_file=" << (race.write_verification ? 1 : 0) << "\n\n";
 
     out << "[bridge]\n"
-        << "port=" << bridge.port << "\n\n";
+        << "port=" << bridge.port << "\n"
+        << "folder=" << bridge.folder << "\n"
+        << "token=" << bridge.token << "\n\n";
 
     out << "[record]\n"
         << "folder=" << record.folder << "\n"
