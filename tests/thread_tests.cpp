@@ -43,6 +43,19 @@
 #define BITFORGE_UNDER_TSAN 0
 #endif
 
+// Debug + ASan is slower than real time, same as TSan: skip the 60 fps / underrun checks.
+#if defined(__SANITIZE_ADDRESS__)
+#define BITFORGE_UNDER_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define BITFORGE_UNDER_ASAN 1
+#endif
+#endif
+#ifndef BITFORGE_UNDER_ASAN
+#define BITFORGE_UNDER_ASAN 0
+#endif
+#define BITFORGE_SKIP_TIMING (BITFORGE_UNDER_TSAN || BITFORGE_UNDER_ASAN)
+
 using namespace bitforge::frontend;
 
 namespace {
@@ -590,7 +603,7 @@ auto test_harness(bool audio_sync) -> void {
     CHECK(r.state_error.empty());
     CHECK(r.longest_stall_ms >= 165.0);
     CHECK(r.frames_seen > 0);
-#if !BITFORGE_UNDER_TSAN
+#if !BITFORGE_SKIP_TIMING
     const double fps = static_cast<double>(r.frames) / r.elapsed_s;
     CHECK(fps >= 57.0 && fps <= 63.0);  // ~60 fps throughout, whatever the UI does
     CHECK(r.silence_ms <= kAllowedSilenceMs);  // an underrun always adds silence
@@ -605,7 +618,7 @@ auto test_harness_control() -> void {
     std::printf("\n    170 ms stalls on the emulation thread: underruns %llu (%.0f ms silence)",
                 static_cast<unsigned long long>(r.underruns), r.silence_ms);
     CHECK(r.frames_ok);
-#if !BITFORGE_UNDER_TSAN
+#if !BITFORGE_SKIP_TIMING
     CHECK(r.underruns >= 3);  // one per stall after the start-up grace
     CHECK(count_underrun_warnings() >= 1);  // normal-speed underruns still warn
 #endif
@@ -629,8 +642,8 @@ auto test_harness_speed() -> void {
                 static_cast<unsigned long long>(r.recover_underruns), r.recover_silence_ms);
     CHECK(r.frames_ok);
     CHECK(r.saw_rewind_status);
+#if !BITFORGE_SKIP_TIMING
     CHECK(r.rewound >= 60);  // 1 s back at least (4 frames per step)
-#if !BITFORGE_UNDER_TSAN
     CHECK(r.normal_frames > 0);
     CHECK(static_cast<double>(r.fast_frames) > kFastForwardMinRatio * static_cast<double>(r.normal_frames));
     CHECK(r.recover_seen);
@@ -848,7 +861,8 @@ int main() {
         {"harness: same stalls on the emu thread (control)", test_harness_control},
         {"harness: fast-forward then rewind", test_harness_speed},
     };
-    std::printf("=== Emulation thread tests%s ===\n", BITFORGE_UNDER_TSAN ? " (ThreadSanitizer: timing checks off)" : "");
+    std::printf("=== Emulation thread tests%s ===\n",
+                BITFORGE_SKIP_TIMING ? " (sanitizer: timing checks off)" : "");
     int passed = 0, failed = 0;
     for (const auto& t : tests) {
         const int before = checks_failed;
